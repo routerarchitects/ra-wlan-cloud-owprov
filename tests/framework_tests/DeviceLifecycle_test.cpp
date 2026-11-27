@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "Poco/AutoPtr.h"
@@ -24,6 +25,11 @@
 #undef protected
 
 #include "Kafka_ProvUpdater.h"
+#include "Poco/Data/SQLite/Connector.h"
+#include "Poco/Data/SessionPool.h"
+#include "Poco/Data/Statement.h"
+#include "framework/DbTransaction.h"
+#include "framework/RetryableTransaction.h"
 
 namespace OpenWifi {
 
@@ -174,6 +180,113 @@ namespace {
 		Check(payload->getValue<std::string>("ObjectType") == "Venue", "venue changes must retain object type");
 		Check(payload->getValue<std::string>("operation") == "creation", "venue changes must retain operation");
 	}
+
+	void InsertInventoryRow(Poco::Data::Session &session, std::string id, std::string serial) {
+		using namespace Poco::Data::Keywords;
+		session << "INSERT INTO inventory (id, serial) VALUES (?, ?)", use(id), use(serial), now;
+	}
+
+	std::string FindInventoryId(Poco::Data::Session &session, std::string serial) {
+		using namespace Poco::Data::Keywords;
+		std::string id;
+		session << "SELECT id FROM inventory WHERE serial = ?", into(id), use(serial), now;
+		return id;
+	}
+
+	void TestDeviceAddedAfterCommit(Poco::Data::SessionPool &pool, Poco::Logger &logger) {
+		auto tag = InventoryTag();
+		DbTransaction tx(pool.get(), logger);
+		InsertInventoryRow(tx.Session(), tag.info.id, tag.serialNumber);
+		tx.AfterCommit([device = tag]() {
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device);
+		});
+		const auto committedTag = std::move(tag);
+
+		Check(KafkaManager()->ProducerThr_.Queue_.size() == 0,
+			  "a pending inventory write must stay out of the producer queue");
+		Check(tx.Commit(), "the inventory transaction must commit");
+
+		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
+		Check(payload->getValue<std::string>("event") == "device_added",
+			  "a committed inventory creation must publish device_added");
+		CheckInventoryFields(*payload, committedTag);
+		auto session = pool.get();
+		Check(FindInventoryId(session, committedTag.serialNumber) == committedTag.info.id,
+			  "committed inventory row must be visible");
+	}
+
+	void TestDeviceAddedSuppressedOnRollback(Poco::Data::SessionPool &pool, Poco::Logger &logger) {
+		auto tag = InventoryTag();
+		tag.info.id = "rolled-back";
+		tag.serialNumber = "AABBCCDDEE01";
+		DbTransaction tx(pool.get(), logger);
+		InsertInventoryRow(tx.Session(), tag.info.id, tag.serialNumber);
+		tx.AfterCommit([device = tag]() {
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device);
+		});
+		tx.MarkFailed("", "simulated inventory operation failure");
+		Check(tx.Rollback(), "the failed inventory transaction must roll back");
+		Check(KafkaManager()->ProducerThr_.Queue_.size() == 0,
+			  "a rolled-back inventory creation must stay out of the producer queue");
+		auto session = pool.get();
+		Check(FindInventoryId(session, tag.serialNumber).empty(), "rolled-back inventory row must be absent");
+	}
+
+	void TestDeviceAddedSuppressedOnConflict(Poco::Data::SessionPool &pool, Poco::Logger &logger) {
+		auto tag = InventoryTag();
+		tag.info.id = "conflicting";
+		tag.serialNumber = "AABBCCDDEE02";
+		const std::string winnerId = "winner";
+		RetryableTransactionOptions options;
+		options.logContext = "device_lifecycle_conflict_test";
+		const auto begin = [&]() { return DbTransaction(pool.get(), logger); };
+
+		const auto conflict = RunRetryableTransaction(logger, options, begin, [&](DbTransaction &tx) {
+			Check(FindInventoryId(tx.Session(), tag.serialNumber).empty(),
+				  "the first pass must see no matching inventory row");
+			InsertInventoryRow(tx.Session(), tag.info.id, tag.serialNumber);
+			tx.AfterCommit([device = tag]() {
+				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device);
+			});
+			tx.MarkFailed("23505", "simulated concurrent inventory creation");
+			return false;
+		});
+		Check(conflict.status == RetryableTransactionStatus::UniqueViolation &&
+				  conflict.lastFailureSqlState == "23505" && conflict.attempts == 1,
+			  "the first transaction must return 23505 to the caller");
+		Check(KafkaManager()->ProducerThr_.Queue_.size() == 0,
+			  "the failed creation pass must stay out of the producer queue");
+
+		{
+			auto session = pool.get();
+			Check(FindInventoryId(session, tag.serialNumber).empty(), "the conflicting write must roll back");
+			InsertInventoryRow(session, winnerId, tag.serialNumber);
+		}
+
+		const auto retry = RunRetryableTransaction(logger, options, begin, [&](DbTransaction &tx) {
+			Check(FindInventoryId(tx.Session(), tag.serialNumber) == winnerId,
+				  "the caller's second pass must find the concurrent winner");
+			return true;
+		});
+		Check(retry.Succeeded(), "the existing-row pass must commit");
+		Check(KafkaManager()->ProducerThr_.Queue_.size() == 0,
+			  "finding the existing inventory row must stay out of the producer queue");
+	}
+
+	void TestTransactionalDeviceAdded() {
+		Poco::Data::SQLite::Connector::registerConnector();
+		Poco::Data::SessionPool pool("SQLite", ":memory:", 1, 1);
+		auto &logger = Poco::Logger::get("DeviceLifecycleTest");
+		{
+			auto session = pool.get();
+			session << "CREATE TABLE inventory (id TEXT PRIMARY KEY, serial TEXT UNIQUE)",
+				Poco::Data::Keywords::now;
+		}
+
+		TestDeviceAddedAfterCommit(pool, logger);
+		TestDeviceAddedSuppressedOnRollback(pool, logger);
+		TestDeviceAddedSuppressedOnConflict(pool, logger);
+	}
 }
 
 int main() {
@@ -187,6 +300,7 @@ int main() {
 	CheckVenueChange("venue-2", "", "entity-2");
 	TestMissingSerialNumber();
 	TestVenueProvisioningChange();
+	TestTransactionalDeviceAdded();
 	KafkaManager()->KafkaEnabled_ = false;
 	return EXIT_SUCCESS;
 }
