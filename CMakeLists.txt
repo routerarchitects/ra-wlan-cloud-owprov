@@ -345,6 +345,20 @@ target_link_libraries(kafka_producer_partitioning_test PRIVATE
 
 add_test(NAME kafka_producer_partitioning_test COMMAND kafka_producer_partitioning_test)
 
+add_executable(device_lifecycle_test
+        tests/framework_tests/DeviceLifecycle_test.cpp
+        src/framework/KafkaManager.cpp
+        src/framework/EventBusManager.cpp
+        src/RESTObjects/RESTAPI_ProvObjects.cpp
+        src/RESTObjects/RESTAPI_SecurityObjects.cpp
+)
+target_link_libraries(device_lifecycle_test PRIVATE
+        ${Poco_LIBRARIES}
+        CppKafka::cppkafka
+        fmt::fmt)
+
+add_test(NAME device_lifecycle_test COMMAND device_lifecycle_test)
+
 add_executable(service_discovery_test
         tests/framework_tests/ServiceDiscovery_test.cpp
         src/framework/MicroService.cpp

@@ -17,6 +17,7 @@
 #include "APConfig.h"
 #include "AutoDiscovery.h"
 #include "DeviceTypeCache.h"
+#include "Kafka_ProvUpdater.h"
 #include "RESTAPI/RESTAPI_db_helpers.h"
 #include "SerialNumberCache.h"
 #include "StorageService.h"
@@ -329,7 +330,10 @@ namespace OpenWifi {
 			ManageMembership(StorageService()->VenueDB(), &ProvObjects::Venue::devices, "",
 							 NewObject.venue, NewObject.info.id);
 			ProvObjects::InventoryTag NewTag;
-			DB_.GetRecord("id", NewObject.info.id, NewTag);
+			if (!DB_.GetRecord("id", NewObject.info.id, NewTag)) {
+				NewTag = NewObject;
+			}
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, NewTag);
 			Poco::JSON::Object Answer;
 			NewTag.to_json(Answer);
 			return ReturnObject(Answer);

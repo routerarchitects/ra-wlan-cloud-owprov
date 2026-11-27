@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "Poco/AutoPtr.h"
+#include "Poco/Checksum.h"
+#include "Poco/JSON/Parser.h"
+#include "Poco/Logger.h"
+
+#define private public
+#define protected public
+#include "framework/KafkaManager.h"
+#include "framework/EventBusManager.h"
+#undef private
+#undef protected
+
+#include "Kafka_ProvUpdater.h"
+
+namespace OpenWifi {
+
+	std::string MicroServiceConfigGetString(const std::string &, const std::string &fallback) {
+		return fallback;
+	}
+
+	bool MicroServiceConfigGetBool(const std::string &, bool fallback) { return fallback; }
+	std::uint64_t MicroServiceConfigGetInt(const std::string &, std::uint64_t fallback) {
+		return fallback;
+	}
+
+	std::string MicroServiceRuntimeInstanceId() { return "owprov-test"; }
+	std::string MicroServicePrivateEndPoint() { return "https://owprov-internal:17005"; }
+	std::uint64_t MicroServiceID() { return 12345; }
+	std::string MicroServiceCreateUUID() { return "test-uuid"; }
+	std::string MicroServiceDataDirectory() { return "/tmp"; }
+	void MicroServiceRefreshRedisRegistration() {}
+	void MicroServiceDeleteRedisRegistration() {}
+	std::uint64_t MicroServiceDaemonBusTimer() { return 50; }
+	std::string MicroServiceMakeSystemEventMessage(const char *) { return "{}"; }
+
+	SubSystemServer::SubSystemServer(const std::string &Name, const std::string &LoggingPrefix,
+									 const std::string &SubSystemConfigPrefix)
+		: Name_(Name), LoggerPrefix_(LoggingPrefix), SubSystemConfigPrefix_(SubSystemConfigPrefix) {
+		Logger_ = std::make_unique<LoggerWrapper>(Poco::Logger::root());
+	}
+
+	void SubSystemServer::initialize(Poco::Util::Application &) {}
+}
+
+using namespace OpenWifi;
+
+namespace {
+
+	void Check(bool condition, const char *message) {
+		if (!condition) {
+			std::cerr << "TEST FAILURE: " << message << '\n';
+			std::exit(EXIT_FAILURE);
+		}
+	}
+
+	Poco::JSON::Object::Ptr TakePayload(const std::string &topic, const std::string &key) {
+		auto &queue = KafkaManager()->ProducerThr_.Queue_;
+		Check(queue.size() == 1, "exactly one Kafka message must be queued");
+		Poco::AutoPtr<Poco::Notification> notification(queue.dequeueNotification());
+		const auto *message = dynamic_cast<const KafkaMessage *>(notification.get());
+		Check(message != nullptr, "producer notification must contain a Kafka message");
+		Check(message->Topic() == topic, "Kafka topic must match the event contract");
+		Check(message->Key() == key, "Kafka key must match the event contract");
+		Check(message->Partition() == KAFKA_PARTITION_UNASSIGNED,
+			  "Kafka must choose the partition from the key");
+
+		Poco::JSON::Parser parser;
+		const auto envelope = parser.parse(message->Payload()).extract<Poco::JSON::Object::Ptr>();
+		Check(envelope && envelope->getObject("system") && envelope->getObject("payload"),
+			  "message must use the system and payload envelope");
+		return envelope->getObject("payload");
+	}
+
+	ProvObjects::InventoryTag InventoryTag() {
+		ProvObjects::InventoryTag tag;
+		tag.info.id = "inventory-1";
+		tag.serialNumber = "A0B1C2D3E4F5";
+		tag.venue = "venue-1";
+		tag.deviceType = "test-device";
+		tag.platform = "switch";
+		tag.entity = "entity-1";
+		tag.subscriber = "subscriber-1";
+		return tag;
+	}
+
+	void CheckInventoryFields(const Poco::JSON::Object &payload, const ProvObjects::InventoryTag &tag) {
+		Check(payload.getValue<std::string>("serialNumber") == "a0b1c2d3e4f5",
+			  "payload must contain the lowercase serial number");
+		Check(payload.getValue<std::string>("id") == tag.info.id, "payload must contain the inventory ID");
+		Check(payload.getValue<std::uint64_t>("timestamp") > 0, "payload must contain a timestamp");
+		Check(payload.getValue<std::string>("venueId") == tag.venue, "payload must contain the current venue");
+		Check(payload.getValue<std::string>("deviceType") == tag.deviceType, "payload must contain the device type");
+		Check(payload.getValue<std::string>("entityId") == tag.entity, "payload must contain the entity ID");
+		Check(payload.getValue<std::string>("subscriberId") == tag.subscriber, "payload must contain the subscriber ID");
+	}
+
+	void TestDeviceAdded() {
+		const auto tag = InventoryTag();
+		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag), "device add must publish");
+		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
+		Check(payload->getValue<std::string>("event") == "device_added", "event must be device_added");
+		CheckInventoryFields(*payload, tag);
+		Check(payload->getValue<std::string>("platform") == tag.platform, "device add must include its platform");
+		Check(!payload->has("previousVenueId"), "device add must omit the previous venue");
+	}
+
+	void TestVenueProvisioningChange() {
+		ProvObjects::Venue venue;
+		venue.info.id = "venue-1";
+		Check(UpdateKafkaProvisioningObject(ProvisioningOperation::creation, venue), "venue creation must publish");
+		const auto payload = TakePayload("provisioning_change", "Venue:venue-1");
+		Check(payload->getValue<std::string>("ObjectType") == "Venue", "venue changes must retain object type");
+		Check(payload->getValue<std::string>("operation") == "creation", "venue changes must retain operation");
+	}
+}
+
+int main() {
+	KafkaManager()->KafkaEnabled_ = true;
+	TestDeviceAdded();
+	TestVenueProvisioningChange();
+	KafkaManager()->KafkaEnabled_ = false;
+	return EXIT_SUCCESS;
+}
