@@ -186,7 +186,13 @@ namespace OpenWifi {
 						 Existing.entity, "", Existing.info.id);
 		ManageMembership(StorageService()->VenueDB(), &ProvObjects::Venue::devices, Existing.venue,
 						 "", Existing.info.id);
-		if (!DB_.DeleteRecord("id", Existing.info.id)) {
+		try {
+			auto tx = StorageService()->BeginTransaction();
+			if (!DB_.DeleteRecord(tx, "id", Existing.info.id) || !tx.Commit()) {
+				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+			}
+		} catch (const Poco::Exception &E) {
+			Logger_.log(E);
 			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		}
 		SerialNumberCache()->DeleteSerialNumber(SerialNumber);
@@ -318,6 +324,7 @@ namespace OpenWifi {
 		}
 
 		if (DB_.CreateRecord(NewObject)) {
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, NewObject);
 			SDK::GW::Device::SetOwnerShip(this, SerialNumber, NewObject.entity, NewObject.venue,
 										  NewObject.subscriber);
 			SerialNumberCache()->AddSerialNumber(SerialNumber, NewObject.deviceType);
@@ -336,7 +343,6 @@ namespace OpenWifi {
 			if (!DB_.GetRecord("id", NewObject.info.id, NewTag)) {
 				NewTag = NewObject;
 			}
-			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, NewTag);
 			Poco::JSON::Object Answer;
 			NewTag.to_json(Answer);
 			return ReturnObject(Answer);
@@ -577,8 +583,21 @@ namespace OpenWifi {
 			}
 		}
 
-		if (StorageService()->InventoryDB().UpdateRecord("id", Existing.info.id, Existing)) {
-			if (Existing.venue != previous_venue) {
+		const bool venueChanged = Existing.venue != previous_venue;
+		bool updated;
+		if (venueChanged) {
+			try {
+				auto tx = StorageService()->BeginTransaction();
+				updated = DB_.UpdateRecord(tx, "id", Existing.info.id, Existing) && tx.Commit();
+			} catch (const Poco::Exception &E) {
+				Logger_.log(E);
+				return InternalError(RESTAPI::Errors::RecordNotUpdated);
+			}
+		} else {
+			updated = DB_.UpdateRecord("id", Existing.info.id, Existing);
+		}
+		if (updated) {
+			if (venueChanged) {
 				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated, Existing,
 												previous_venue);
 			}
