@@ -117,6 +117,55 @@ namespace {
 		Check(!payload->has("previousVenueId"), "device add must omit the previous venue");
 	}
 
+	void TestDefaultPlatform() {
+		auto tag = InventoryTag();
+		tag.platform.clear();
+		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag),
+			  "device add with an unspecified platform must publish");
+		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
+		Check(payload->getValue<std::string>("platform") == "AP", "default platform must be AP");
+	}
+
+	void TestDeviceDeleted() {
+		const auto tag = InventoryTag();
+		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, tag),
+			  "device delete must publish");
+		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
+		Check(payload->getValue<std::string>("event") == "device_deleted", "event must be device_deleted");
+		CheckInventoryFields(*payload, tag);
+		Check(!payload->has("previousVenueId"), "device delete must omit the previous venue");
+		Check(!payload->has("platform"), "device delete must omit the platform");
+	}
+
+	void CheckVenueChange(const std::string &previousVenue, const std::string &venue,
+						  const std::string &entity = "") {
+		auto tag = InventoryTag();
+		tag.venue = venue;
+		tag.entity = entity;
+		tag.subscriber.clear();
+		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated, tag, previousVenue),
+			  "venue update must publish");
+		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
+		Check(payload->getValue<std::string>("event") == "device_venue_updated",
+			  "event must be device_venue_updated");
+		CheckInventoryFields(*payload, tag);
+		Check(payload->getValue<std::string>("previousVenueId") == previousVenue,
+			  "venue update must carry the previous venue");
+		Check(!payload->has("platform"), "venue update must omit the platform");
+	}
+
+	void TestMissingSerialNumber() {
+		auto tag = InventoryTag();
+		tag.serialNumber.clear();
+		Check(!PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag),
+			  "an empty serial number must be rejected");
+		tag.serialNumber = " \t";
+		Check(!PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag),
+			  "a whitespace-only serial number must be rejected");
+		Check(KafkaManager()->ProducerThr_.Queue_.size() == 0,
+			  "a rejected event must stay out of the producer queue");
+	}
+
 	void TestVenueProvisioningChange() {
 		ProvObjects::Venue venue;
 		venue.info.id = "venue-1";
@@ -130,6 +179,13 @@ namespace {
 int main() {
 	KafkaManager()->KafkaEnabled_ = true;
 	TestDeviceAdded();
+	TestDefaultPlatform();
+	TestDeviceDeleted();
+	CheckVenueChange("", "venue-1");
+	CheckVenueChange("venue-1", "venue-2");
+	CheckVenueChange("venue-2", "");
+	CheckVenueChange("venue-2", "", "entity-2");
+	TestMissingSerialNumber();
 	TestVenueProvisioningChange();
 	KafkaManager()->KafkaEnabled_ = false;
 	return EXIT_SUCCESS;

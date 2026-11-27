@@ -186,8 +186,11 @@ namespace OpenWifi {
 						 Existing.entity, "", Existing.info.id);
 		ManageMembership(StorageService()->VenueDB(), &ProvObjects::Venue::devices, Existing.venue,
 						 "", Existing.info.id);
-		DB_.DeleteRecord("id", Existing.info.id);
+		if (!DB_.DeleteRecord("id", Existing.info.id)) {
+			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+		}
 		SerialNumberCache()->DeleteSerialNumber(SerialNumber);
+		PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, Existing);
 		return OK();
 	}
 
@@ -575,6 +578,10 @@ namespace OpenWifi {
 		}
 
 		if (StorageService()->InventoryDB().UpdateRecord("id", Existing.info.id, Existing)) {
+			if (Existing.venue != previous_venue) {
+				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated, Existing,
+												previous_venue);
+			}
 			MoveUsage(StorageService()->PolicyDB(), DB_, FromPolicy, ToPolicy, Existing.info.id);
 			MoveUsage(StorageService()->LocationDB(), DB_, FromLocation, ToLocation,
 					  Existing.info.id);
