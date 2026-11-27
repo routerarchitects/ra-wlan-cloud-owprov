@@ -8,6 +8,7 @@
 
 #include "storage_inventory.h"
 #include <algorithm>
+#include "Kafka_ProvUpdater.h"
 #include "RESTObjects/RESTAPI_SecurityObjects.h"
 #include "SerialNumberCache.h"
 #include "StorageService.h"
@@ -318,6 +319,9 @@ namespace OpenWifi {
 							}
 						}
 
+						tx.AfterCommit([Device = NewDevice]() {
+							PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, Device);
+						});
 						CreatedNew = true;
 						CommittedDevice = std::move(NewDevice);
 						return true;
