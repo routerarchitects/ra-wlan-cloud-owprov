@@ -714,7 +714,13 @@ jobs:
 
           # Keep the mock registry entries live through the fault cases.
           refresh_services
-          (while sleep 25; do refresh_services; done) &
+          (
+            while sleep 25; do
+              if ! refresh_services; then
+                echo 'Mock service registration refresh failed. Retrying.' >&2
+              fi
+            done
+          ) &
           refresh_pid=$!
           trap 'kill "$refresh_pid" 2>/dev/null || true; wait "$refresh_pid" 2>/dev/null || true' EXIT
           bash tests/lab_tests/subscriber_lifecycle_test.sh

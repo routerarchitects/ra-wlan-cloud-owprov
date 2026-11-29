@@ -32,6 +32,7 @@ device_type=edgecore_eap101
 fixture_number=0
 fault_function=""
 work=$(mktemp -d)
+trap 'rm -r "$work"' EXIT
 declare -a fixture_serials=() fixture_users=() fixture_venues=()
 
 sql() {
@@ -192,7 +193,7 @@ expect_rows() {
 
 saved_inventory() {
     sql "SELECT json_build_object('id',id,'venue',venue,'entity',entity,
-        'subscriber',subscriber,'deviceType',devicetype,'platform',platform)
+        'subscriber',subscriber,'deviceType',devicetype,'platform',platform,'locale',locale)
         FROM inventory WHERE lower(serialnumber)='$serial';"
 }
 
@@ -348,7 +349,9 @@ for mode in zero_row deferred; do
     install_fault "$mode" UPDATE
     device_request PUT "$subscriber_device" 500 fr
     expect_rows 1 1
-    [[ $(saved_inventory) == "$saved" ]] || fail 'Failed PUT changed saved inventory identity or venue'
+    [[ $(saved_inventory) == "$saved" ]] || fail 'Failed PUT changed saved inventory identity, venue, or locale'
+    [[ $(sql "SELECT locale FROM sub_devices4 WHERE id='$subscriber_device';") == fr ]] ||
+        fail 'Failed PUT did not preserve the preceding subscriber-device write'
     [[ $mode != deferred ]] || require_commit_failure
     assert_events none
     echo "PASS PUT $mode 500, original inventory venue retained, no event"
