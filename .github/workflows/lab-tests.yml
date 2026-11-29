@@ -83,6 +83,12 @@ jobs:
               --if-not-exists
           done
 
+          # Lifecycle events are partitioned by canonical lowercase serial number.
+          docker exec kafka /opt/kafka/bin/kafka-topics.sh \
+            --bootstrap-server localhost:9092 \
+            --create --topic device_lifecycle \
+            --partitions 3 --replication-factor 1 --if-not-exists
+
 
       # ── Build owprov Docker image ─────────────────────────────────────────────
       - name: Set up Docker Buildx
@@ -693,6 +699,34 @@ jobs:
 
           echo "Checking owprov logs for Kafka registration status..."
           docker logs owprov 2>&1 | grep -i "microservices" || true
+
+      # ── Prove subscriber lifecycle events against real PostgreSQL + Kafka ─────
+      - name: Execute Subscriber Lifecycle Lab
+        run: |
+          set -euo pipefail
+          refresh_services() {
+            printf '%s\n' \
+              '{"event":"join","id":16001,"type":"owsec","publicEndPoint":"https://localhost:16001","privateEndPoint":"https://localhost:16001","key":"testkey","version":"2.1.0"}' \
+              '{"event":"join","id":16004,"type":"owfms","publicEndPoint":"https://localhost:16004","privateEndPoint":"https://localhost:16004","key":"testkey","version":"2.1.0"}' \
+              | timeout 15s docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh \
+                  --bootstrap-server localhost:9092 --topic service_events
+          }
+
+          # Keep the mock registry entries live through the fault cases.
+          refresh_services
+          (while sleep 25; do refresh_services; done) &
+          refresh_pid=$!
+          trap 'kill "$refresh_pid" 2>/dev/null || true; wait "$refresh_pid" 2>/dev/null || true' EXIT
+          bash tests/lab_tests/subscriber_lifecycle_test.sh
+        env:
+          OWPROV_LIFECYCLE_LAB: "1"
+          OWPROV_LIFECYCLE_API: "https://localhost:16005/api/v1"
+          OWPROV_LIFECYCLE_OWSEC: "https://localhost:16001/api/v1"
+          OWPROV_LIFECYCLE_PG_CONTAINER: "postgres"
+          OWPROV_LIFECYCLE_KAFKA_CONTAINER: "kafka"
+          OWPROV_LIFECYCLE_OWPROV_CONTAINER: "owprov"
+          OWPROV_LIFECYCLE_TOPIC: "device_lifecycle"
+          OWPROV_LIFECYCLE_ROOT_TOKEN: "root-test-token"
 
       # ── Run combined test suite ───────────────────────────────────────────────
       - name: Execute Combined Lab Test Suite (Root + Admin)
