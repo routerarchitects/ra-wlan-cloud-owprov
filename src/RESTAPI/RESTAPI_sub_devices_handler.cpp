@@ -9,6 +9,7 @@
 
 #include "RESTAPI_sub_devices_handler.h"
 #include "APConfig.h"
+#include "Kafka_ProvUpdater.h"
 #include "Poco/Net/HTTPServerResponse.h"
 #include "Poco/String.h"
 #include "RESTAPI/RESTAPI_db_helpers.h"
@@ -558,31 +559,86 @@ namespace OpenWifi {
 		}
 
 		if (inventoryDB.GetRecord("serialNumber", newObject.serialNumber, inventoryRecord)) {
-			const auto fromPolicy = inventoryRecord.managementPolicy;
-			const auto fromConfiguration = inventoryRecord.deviceConfiguration;
-			const auto fromVenue = inventoryRecord.venue;
+			const auto inventoryId = inventoryRecord.info.id;
+			ProvObjects::InventoryTag persistedRecord;
+			std::string fromPolicy;
+			std::string fromConfiguration;
+			std::string fromVenue;
+			try {
+				auto tx = StorageService()->BeginTransaction();
+				if (!inventoryDB.GetRecordForSubscriberMutation(tx, inventoryId, inventoryRecord)) {
+					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
+						"failed to load existing inventory id=[{}] for serial=[{}].", inventoryId,
+						newObject.serialNumber));
+					return false;
+				}
+				persistedRecord = inventoryRecord;
 
-			inventoryRecord.subscriber = newObject.subscriberId;
-			inventoryRecord.deviceType = newObject.deviceType;
-			inventoryRecord.managementPolicy = newObject.managementPolicy;
-			if (!newObject.deviceConfiguration.empty()) {
-				inventoryRecord.deviceConfiguration = newObject.deviceConfiguration;
-			}
-			inventoryRecord.deviceRules = newObject.deviceRules;
-			inventoryRecord.state = newObject.state;
-			inventoryRecord.locale = newObject.locale;
-			inventoryRecord.realMacAddress = newObject.realMacAddress;
-			if (!resolvedVenueId.empty()) {
-				inventoryRecord.venue = resolvedVenueId;
-			}
-			inventoryRecord.info.modified = Utils::Now();
+				fromPolicy = inventoryRecord.managementPolicy;
+				fromConfiguration = inventoryRecord.deviceConfiguration;
+				fromVenue = inventoryRecord.venue;
+				inventoryRecord.subscriber = newObject.subscriberId;
+				inventoryRecord.deviceType = newObject.deviceType;
+				inventoryRecord.managementPolicy = newObject.managementPolicy;
+				if (!newObject.deviceConfiguration.empty()) {
+					inventoryRecord.deviceConfiguration = newObject.deviceConfiguration;
+				}
+				inventoryRecord.deviceRules = newObject.deviceRules;
+				inventoryRecord.state = newObject.state;
+				inventoryRecord.locale = newObject.locale;
+				inventoryRecord.realMacAddress = newObject.realMacAddress;
+				if (!resolvedVenueId.empty()) {
+					inventoryRecord.venue = resolvedVenueId;
+				}
+				inventoryRecord.info.modified = Utils::Now();
 
-			if (!inventoryDB.UpdateRecord("id", inventoryRecord.info.id, inventoryRecord)) {
-				poco_warning(Logger(),
-							 fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-										 "failed to update existing inventory id=[{}] for "
-										 "serial=[{}].",
-										 inventoryRecord.info.id, newObject.serialNumber));
+				// MySQL can report zero rows for an exactly identical projected update.
+				const auto unchanged = inventoryDB.IsMySQL() &&
+					inventoryRecord.info.modified == persistedRecord.info.modified &&
+					inventoryRecord.subscriber == persistedRecord.subscriber &&
+					inventoryRecord.deviceType == persistedRecord.deviceType &&
+					inventoryRecord.managementPolicy == persistedRecord.managementPolicy &&
+					inventoryRecord.deviceConfiguration == persistedRecord.deviceConfiguration &&
+					inventoryRecord.deviceRules.rcOnly == persistedRecord.deviceRules.rcOnly &&
+					inventoryRecord.deviceRules.rrm == persistedRecord.deviceRules.rrm &&
+					inventoryRecord.deviceRules.firmwareUpgrade ==
+						persistedRecord.deviceRules.firmwareUpgrade &&
+					inventoryRecord.state == persistedRecord.state &&
+					inventoryRecord.locale == persistedRecord.locale &&
+					inventoryRecord.realMacAddress == persistedRecord.realMacAddress &&
+					inventoryRecord.venue == persistedRecord.venue;
+				if (!unchanged &&
+					!inventoryDB.UpdateRecord(tx, "id", inventoryRecord.info.id, inventoryRecord)) {
+					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
+						"failed to update existing inventory id=[{}] for serial=[{}].", inventoryId,
+						newObject.serialNumber));
+					return false;
+				}
+				if (!unchanged && !inventoryDB.GetRecordForSubscriberMutation(
+						tx, inventoryRecord.info.id, persistedRecord)) {
+					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
+						"failed to reload existing inventory id=[{}] for serial=[{}].", inventoryId,
+						newObject.serialNumber));
+					return false;
+				}
+				if (unchanged) {
+					persistedRecord = inventoryRecord;
+				}
+				if (fromVenue != persistedRecord.venue) {
+					tx.AfterCommit([persistedRecord, fromVenue]() {
+						PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated,
+															persistedRecord, fromVenue);
+					});
+				}
+				if (!tx.Commit()) {
+					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
+						"failed to commit existing inventory id=[{}] for serial=[{}].", inventoryId,
+						newObject.serialNumber));
+					return false;
+				}
+				inventoryRecord = persistedRecord;
+			} catch (const Poco::Exception &e) {
+				Logger().log(e);
 				return false;
 			}
 
@@ -619,12 +675,29 @@ namespace OpenWifi {
 		inventoryRecord.platform = "AP";
 		inventoryRecord.venue = resolvedVenueId;
 
-		if (!inventoryDB.CreateRecord(inventoryRecord)) {
-			poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to create "
-											   "inventory record for serial [{}].",
-											   newObject.serialNumber));
+		ProvObjects::InventoryTag persistedRecord;
+		try {
+			auto tx = StorageService()->BeginTransaction();
+			if (!inventoryDB.CreateRecord(tx, inventoryRecord) ||
+				!inventoryDB.GetRecordForSubscriberMutation(tx, inventoryRecord.info.id, persistedRecord)) {
+				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to create or reload "
+					"inventory record for serial [{}].", newObject.serialNumber));
+				return false;
+			}
+			tx.AfterCommit([persistedRecord]() {
+				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, persistedRecord);
+			});
+			if (!tx.Commit()) {
+				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to commit "
+					"inventory record for serial [{}].", newObject.serialNumber));
+				return false;
+			}
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
 			return false;
 		}
+
+		inventoryRecord = persistedRecord;
 
 		poco_information(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
 											   "created inventory id=[{}], venue=[{}], "
@@ -687,11 +760,28 @@ namespace OpenWifi {
 		for (const auto &deviceConfiguration : configurationsToCleanup) {
 			CleanupSubscriberConfigurationRecord(deviceConfiguration, inventoryRecord.info.id);
 		}
-		if (!StorageService()->InventoryDB().DeleteRecord("id", inventoryRecord.info.id)) {
-			poco_warning(Logger(),
-						 fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to delete "
-									 "inventory [{}] for serial [{}].",
-									 inventoryRecord.info.id, existingObject.serialNumber));
+		try {
+			auto tx = StorageService()->BeginTransaction();
+			ProvObjects::InventoryTag deletedRecord;
+			if (!StorageService()->InventoryDB().GetRecordForSubscriberMutation(
+					tx, inventoryRecord.info.id, deletedRecord) ||
+				!StorageService()->InventoryDB().DeleteRecord(tx, "id", deletedRecord.info.id)) {
+				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to delete "
+					"inventory [{}] for serial [{}].", inventoryRecord.info.id,
+					existingObject.serialNumber));
+				return;
+			}
+			tx.AfterCommit([deletedRecord]() {
+				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, deletedRecord);
+			});
+			if (!tx.Commit()) {
+				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to commit "
+					"inventory deletion [{}] for serial [{}].", inventoryRecord.info.id,
+					existingObject.serialNumber));
+				return;
+			}
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
 			return;
 		}
 		SerialNumberCache()->DeleteSerialNumber(existingObject.serialNumber);

@@ -178,6 +178,40 @@ namespace OpenWifi {
 	InventoryDB::InventoryDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L)
 		: DB(T, "inventory", InventoryDB_Fields, InventoryDB_Indexes, P, L, "inv") {}
 
+	bool InventoryDB::GetRecordForSubscriberMutation(DbTransaction &tx, const std::string &id,
+													 ProvObjects::InventoryTag &record) {
+		if (Type_ == OpenWifi::DBType::pgsql) {
+			return GetRecordForUpdate(tx, "id", id, record);
+		}
+
+		if (Type_ == OpenWifi::DBType::mysql) {
+			try {
+				auto lookupId = id;
+				Poco::Data::Statement lock(tx.Session());
+				std::string lockedId;
+				lock << "SELECT id FROM inventory WHERE id = ? FOR UPDATE",
+					Poco::Data::Keywords::into(lockedId), Poco::Data::Keywords::use(lookupId);
+				if (lock.execute() != 1) {
+					return false;
+				}
+			} catch (const Poco::Exception &e) {
+				Logger().log(e);
+				tx.MarkFailed(e);
+				return false;
+			} catch (const std::exception &e) {
+				Logger().error("Subscriber inventory lock failed: " + std::string(e.what()));
+				tx.MarkFailed("", e.what());
+				return false;
+			} catch (...) {
+				Logger().error("Subscriber inventory lock failed: unknown exception");
+				tx.MarkFailed();
+				return false;
+			}
+		}
+
+		return GetRecord(tx, "id", id, record);
+	}
+
 	bool InventoryDB::CreateFromConnection(const std::string &SerialNumberRaw,
 										   const std::string &ConnectionInfo,
 										   const std::string &DeviceType,

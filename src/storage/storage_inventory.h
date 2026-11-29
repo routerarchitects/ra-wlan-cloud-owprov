@@ -34,6 +34,9 @@ namespace OpenWifi {
 		bool EvaluateDeviceIDRules(const std::string &id, ProvObjects::DeviceRules &Rules);
 		bool EvaluateDeviceSerialNumberRules(const std::string &serialNumber,
 											 ProvObjects::DeviceRules &Rules);
+		bool GetRecordForSubscriberMutation(DbTransaction &tx, const std::string &id,
+												   ProvObjects::InventoryTag &record);
+		[[nodiscard]] bool IsMySQL() const { return Type_ == OpenWifi::DBType::mysql; }
 
 		inline uint32_t Version() override { return 1; }
 
