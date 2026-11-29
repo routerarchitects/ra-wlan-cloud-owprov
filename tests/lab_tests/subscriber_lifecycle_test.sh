@@ -1,155 +1,377 @@
 #!/usr/bin/env bash
-# Live acceptance coverage for the subscriber inventory lifecycle contract.
-# This deliberately talks only to the disposable loopback lab started by lab-tests.yml.
+# Exercise the public subscriber API against the disposable workflow services.
 set -euo pipefail
 
-if [[ "${OWPROV_LIFECYCLE_LAB:-}" != "1" ]]; then
-  echo "Refusing to write lab fixtures: set OWPROV_LIFECYCLE_LAB=1" >&2
-  exit 64
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+if [[ ${OWPROV_LIFECYCLE_LAB:-} != 1 ]]; then
+    echo 'Set OWPROV_LIFECYCLE_LAB=1 to permit disposable fixture writes.' >&2
+    exit 64
 fi
 
-api="${OWPROV_LIFECYCLE_API:-https://localhost:16005/api/v1}"
-owsec="${OWPROV_LIFECYCLE_OWSEC:-https://localhost:16001/api/v1}"
-pg="${OWPROV_LIFECYCLE_PG_CONTAINER:-postgres}"
-kafka="${OWPROV_LIFECYCLE_KAFKA_CONTAINER:-kafka}"
-owprov="${OWPROV_LIFECYCLE_OWPROV_CONTAINER:-owprov}"
-topic="${OWPROV_LIFECYCLE_TOPIC:-device_lifecycle}"
-root_token="${OWPROV_LIFECYCLE_ROOT_TOKEN:-root-test-token}"
-run="lifecycle$(date +%s)$RANDOM"
-prefix="lab-${run}"
-# The API validates MAC-style serials, so every scenario uses exactly 12 hex digits.
-serial_base="a1b2c3${run: -4}"
-tmp="$(mktemp -d)"
-declare -a serials=() subusers=() triggers=()
+api=${OWPROV_LIFECYCLE_API:-https://localhost:16005/api/v1}
+owsec=${OWPROV_LIFECYCLE_OWSEC:-https://localhost:16001/api/v1}
+postgres=${OWPROV_LIFECYCLE_PG_CONTAINER:-postgres}
+kafka=${OWPROV_LIFECYCLE_KAFKA_CONTAINER:-kafka}
+owprov=${OWPROV_LIFECYCLE_OWPROV_CONTAINER:-owprov}
+topic=${OWPROV_LIFECYCLE_TOPIC:-device_lifecycle}
+token=${OWPROV_LIFECYCLE_ROOT_TOKEN:-root-test-token}
+for url in "$api" "$owsec"; do
+    [[ $url =~ ^https://(localhost|127\.0\.0\.1):[0-9]+/api/v1$ ]] ||
+        fail "Expected a loopback HTTPS API, got $url"
+done
 
-die() { echo "ERROR: $*" >&2; exit 1; }
-note() { echo "[subscriber-lifecycle] $*"; }
-sql() { docker exec -i "$pg" psql -v ON_ERROR_STOP=1 -q -t -A -U "${OWPROV_LIFECYCLE_PGUSER:-owprov}" -d "${OWPROV_LIFECYCLE_PGDATABASE:-owprov}" -c "$1"; }
-q() { printf "%s" "$1" | sed "s/'/''/g"; }
-status() { curl -k -sS -o "$tmp/response" -w '%{http_code}' -X "$1" "$2" -H "Authorization: Bearer $root_token" -H 'Content-Type: application/json' ${3:+--data "$3"}; }
-expect_status() { local got; got=$(status "$1" "$2" "${3:-}"); [[ "$got" == "$4" ]] || { cat "$tmp/response" >&2; die "$1 $2: expected HTTP $4, got $got"; }; }
-inventory_count() { sql "SELECT COUNT(*) FROM inventory WHERE lower(serialnumber)=lower('$(q "$1")');"; }
-subscriber_count() { sql "SELECT COUNT(*) FROM sub_devices4 WHERE lower(serialnumber)=lower('$(q "$1")');"; }
-inventory_id() { sql "SELECT id FROM inventory WHERE lower(serialnumber)=lower('$(q "$1")');"; }
-venue_of() { sql "SELECT COALESCE(venue,'') FROM inventory WHERE lower(serialnumber)=lower('$(q "$1")');"; }
+run_id=$(cat /proc/sys/kernel/random/uuid)
+serial_prefix="02${run_id:0:8}"
+sql_prefix="lifecycle_${run_id:0:8}"
+operator="lab-$run_id"
+device_type=edgecore_eap101
+fixture_number=0
+fault_function=""
+work=$(mktemp -d)
+declare -a fixture_serials=() fixture_users=() fixture_venues=()
 
-events_for() {
-  # The topic is created fresh for the CI job.  Bounded consumption is retained for
-  # local reruns, where a matching run-scoped serial is the only accepted record.
-  docker exec "$kafka" /opt/kafka/bin/kafka-console-consumer.sh \
-    --bootstrap-server localhost:9092 --topic "$topic" --from-beginning --timeout-ms 3000 \
-    --property print.key=true --property key.separator=$'\t' 2>/dev/null \
-    | grep -i "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" || true
+sql() {
+    docker exec -i "$postgres" psql -XqAt -v ON_ERROR_STOP=1 \
+        -U "${OWPROV_LIFECYCLE_PGUSER:-owprov}" -d "${OWPROV_LIFECYCLE_PGDATABASE:-owprov}" \
+        -c "$1"
 }
-event_count() { events_for "$1" | wc -l | tr -d ' '; }
-expect_events() {
-  local serial="$1" expected="$2" event="${3:-}" deadline=$((SECONDS + 20)) got
-  while (( SECONDS < deadline )); do
-    got=$(event_count "$serial")
-    [[ "$got" == "$expected" ]] && break
-    sleep 1
-  done
-  got=$(event_count "$serial")
-  [[ "$got" == "$expected" ]] || { events_for "$serial" >&2; die "$serial: expected $expected lifecycle record(s), got $got"; }
-  if [[ -n "$event" ]]; then
-    events_for "$serial" | grep -F '"event":"'"$event"'"' >/dev/null || die "$serial: missing $event payload"
-  fi
-  # Drain a second bounded window to detect delayed unexpected publication.
-  sleep 2
-  [[ "$(event_count "$serial")" == "$expected" ]] || die "$serial: event count changed during silence window"
+
+http() {
+    local method=$1 url=$2 expected=$3 status
+    local -a body=()
+    if [[ $# == 4 ]]; then
+        body=(--data "$4")
+    fi
+    status=$(curl -ksS --max-time 15 -o "$work/body" -w '%{http_code}' \
+        -X "$method" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+        "${body[@]}" "$url")
+    if [[ $status != "$expected" ]]; then
+        cat "$work/body" >&2
+        fail "$method $url returned HTTP $status, expected $expected"
+    fi
+}
+
+remove_fault() {
+    if [[ -n $fault_function ]]; then
+        sql "DROP TRIGGER IF EXISTS $fault_function ON inventory;
+             DROP FUNCTION IF EXISTS $fault_function();"
+        fault_function=""
+    fi
 }
 
 cleanup() {
-  set +e
-  for t in "${triggers[@]}"; do sql "DROP TRIGGER IF EXISTS $t ON inventory;"; done
-  sql "DROP FUNCTION IF EXISTS ${prefix}_before(); DROP FUNCTION IF EXISTS ${prefix}_deferred();" >/dev/null 2>&1
-  for s in "${serials[@]}"; do
-    sql "DELETE FROM sub_devices4 WHERE lower(serialnumber)=lower('$(q "$s")'); DELETE FROM inventory WHERE lower(serialnumber)=lower('$(q "$s")');" >/dev/null 2>&1
-  done
-  for id in "${subusers[@]}"; do curl -k -sS -X DELETE "$owsec/subuser/$id" -H "Authorization: Bearer $root_token" >/dev/null 2>&1; done
-  rm -rf "$tmp"
+    local status=$? cleanup_failed=0 value
+    set +e
+    remove_fault || cleanup_failed=1
+    for value in "${fixture_serials[@]}"; do
+        sql "DELETE FROM sub_devices4 WHERE lower(serialnumber)='$value';
+             DELETE FROM inventory WHERE lower(serialnumber)='$value';" || cleanup_failed=1
+    done
+    for value in "${fixture_venues[@]}"; do
+        sql "DELETE FROM venues WHERE id='$value';" || cleanup_failed=1
+    done
+    for value in "${fixture_users[@]}"; do
+        curl -kfsS --max-time 10 -X DELETE -H "Authorization: Bearer $token" \
+            "$owsec/subuser/$value" >/dev/null || cleanup_failed=1
+    done
+    sql "DELETE FROM operators2 WHERE id='$operator';" || cleanup_failed=1
+    rm -r "$work"
+    if (( cleanup_failed )); then
+        echo 'Disposable fixture cleanup failed.' >&2
+        (( status != 0 )) || status=1
+    fi
+    exit "$status"
 }
-trap cleanup EXIT
 
-docker inspect "$pg" >/dev/null && docker inspect "$kafka" >/dev/null || die "required disposable PostgreSQL/Kafka containers are unavailable"
-curl -kfsS "$api/system?command=info" >/dev/null || die "owprov API is unavailable at $api"
-docker exec "$kafka" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic "$topic" >/dev/null || die "Kafka topic $topic is unavailable"
+offsets() {
+    docker exec "$kafka" /opt/kafka/bin/kafka-get-offsets.sh \
+        --bootstrap-server localhost:9092 --topic "$topic" --time -1 > "$1"
+    awk -F: -v topic="$topic" '
+        NF != 3 || $1 != topic || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || seen[$2]++ {exit 1}
+        END {if (NR == 0) exit 1}
+    ' "$1" || fail "Unexpected offsets for topic $topic"
+    sort -t: -k2,2n -o "$1" "$1"
+}
 
-make_subuser() {
-  local id="$1" payload
-  payload="{\"id\":\"$id\",\"userId\":\"$id\",\"email\":\"$id@lab.invalid\",\"name\":\"$id\"}"
-  expect_status POST "$owsec/subuser/0" "$payload" 200
-  curl -kfsS "$owsec/subuser/$id" -H "Authorization: Bearer $root_token" | grep -F "$id" >/dev/null || die "mock subuser $id was not persisted"
-  subusers+=("$id")
+read_window() {
+    local ignored partition start end count
+    : > "$work/records"
+    while IFS=: read -r ignored partition start; do
+        end=$(awk -F: -v partition="$partition" '$2 == partition {print $3}' "$work/after")
+        [[ $end =~ ^[0-9]+$ ]] || fail "Missing Kafka partition $partition"
+        count=$((end - start))
+        (( count >= 0 )) || fail "Kafka end offset regressed in partition $partition"
+        if (( count > 0 )); then
+            docker exec "$kafka" /opt/kafka/bin/kafka-console-consumer.sh \
+                --bootstrap-server localhost:9092 --topic "$topic" --partition "$partition" \
+                --offset "$start" --max-messages "$count" --timeout-ms 10000 \
+                --property print.key=true --property key.separator=$'\t' > "$work/partition"
+            [[ $(wc -l < "$work/partition") == "$count" ]] ||
+                fail "Read an incomplete Kafka window in partition $partition"
+            cat "$work/partition" >> "$work/records"
+        fi
+    done < "$work/before"
 }
-make_venue() {
-  local id="$1" subscriber="$2"
-  sql "INSERT INTO venues (id,name,description,notes,created,modified,entity,parent,children,devices,managementpolicy,topology,design,contacts,location,devicerules,tags,deviceconfiguration,sourceip,variables,configurations,maps,managementpolicies,managementroles,boards,subscriber) VALUES ('$id','$id','','[]',1,1,'','','[]','[]','','[]','','[]','','{}','[]','[]','[]','[]','[]','[]','[]','[]','[]','[]','$(q "$subscriber")') ON CONFLICT (id) DO UPDATE SET subscriber=EXCLUDED.subscriber, boards='[]';"
+
+assert_events() {
+    local event=$1 saved=${2:-'{}'} previous=${3:-} deadline=$((SECONDS + 20))
+    # The producer queues messages asynchronously. Wait for a positive event and
+    # give the producer a second window to reveal duplicates or unexpected messages.
+    if [[ $event != none ]]; then
+        offsets "$work/after"
+        while cmp -s "$work/before" "$work/after"; do
+            (( SECONDS < deadline )) || fail "Timed out waiting for $event on $serial"
+            sleep 1
+            offsets "$work/after"
+        done
+    fi
+    sleep 2
+    offsets "$work/after"
+    read_window
+    jq -Rsc --arg serial "$serial" '
+        split("\n") | map(select(length > 0) | split("\t") |
+            {key: .[0], payload: (.[1] | fromjson | .payload)}) |
+        map(select((.key | ascii_downcase) == $serial or
+            ((.payload.serialNumber // "") | ascii_downcase) == $serial))
+    ' "$work/records" > "$work/matching"
+    if [[ $event == none ]]; then
+        jq -e 'length == 0' "$work/matching" >/dev/null ||
+            fail "Unexpected Kafka record for $serial: $(cat "$work/matching")"
+        return
+    fi
+    jq -e --arg key "$serial" --arg event "$event" --arg previous "$previous" \
+        --argjson saved "$saved" '
+          length == 1 and (.[0] | .key == $key and (.payload |
+            .serialNumber == $key and .event == $event and
+            .id == $saved.id and .venueId == $saved.venue and
+            .entityId == $saved.entity and .subscriberId == $saved.subscriber and
+            .deviceType == $saved.deviceType and
+            (.timestamp | type == "number" and . > 0) and
+            if $event == "device_added" then
+                .platform == $saved.platform and (has("previousVenueId") | not)
+            elif $event == "device_venue_updated" then
+                .previousVenueId == $previous and (has("platform") | not)
+            else
+                (has("platform") or has("previousVenueId") | not)
+            end))
+        ' "$work/matching" >/dev/null ||
+        fail "Expected one $event matching saved inventory for $serial: $(cat "$work/matching")"
 }
+
+new_fixture() {
+    (( fixture_number += 1 ))
+    printf -v serial '%s%02x' "$serial_prefix" "$fixture_number"
+    subscriber=$(cat /proc/sys/kernel/random/uuid)
+    subscriber_device=""
+    [[ $(rows inventory) == 0 && $(rows sub_devices4) == 0 ]] ||
+        fail "Fixture serial $serial is already in use"
+    fixture_serials+=("$serial")
+
+    local body
+    body=$(jq -cn --arg id "$subscriber" \
+        '{id:$id, userId:$id, name:$id, email:($id + "@lab.invalid")}')
+    http POST "$owsec/subuser/0" 200 "$body"
+    fixture_users+=("$subscriber")
+    http GET "$owsec/subuser/$subscriber" 200
+    jq -e --arg id "$subscriber" '.id == $id' "$work/body" >/dev/null ||
+        fail "Mock subuser $subscriber was not saved"
+}
+
+rows() {
+    sql "SELECT count(*) FROM $1 WHERE lower(serialnumber)='$serial';"
+}
+
+expect_rows() {
+    [[ $(rows inventory) == "$1" && $(rows sub_devices4) == "$2" ]] ||
+        fail "$serial expected $1 inventory and $2 subscriber rows"
+}
+
+saved_inventory() {
+    sql "SELECT json_build_object('id',id,'venue',venue,'entity',entity,
+        'subscriber',subscriber,'deviceType',devicetype,'platform',platform)
+        FROM inventory WHERE lower(serialnumber)='$serial';"
+}
+
+expect_venue() {
+    local saved=$1 expected=$2
+    [[ $(jq -er .venue <<< "$saved") == "$expected" ]] ||
+        fail "$serial did not save venue '$expected': $saved"
+}
+
+device_request() {
+    local method=$1 target=$2 expected=$3 locale=$4 body
+    body=$(jq -cn --arg serial "${serial^^}" --arg subscriber "$subscriber" \
+        --arg operator "$operator" --arg type "$device_type" --arg locale "$locale" '
+        {name:"lifecycle-lab",serialNumber:$serial,subscriberId:$subscriber,
+         operatorId:$operator,deviceGroup:"olg",deviceType:$type,locale:$locale}')
+    offsets "$work/before"
+    http "$method" "$api/subscriberDevice/$target" "$expected" "$body"
+}
+
 create_device() {
-  local serial="$1" subscriber="$2" payload
-  serials+=("$serial")
-  payload="{\"name\":\"$prefix\",\"serialNumber\":\"${serial^^}\",\"subscriberId\":\"$subscriber\",\"deviceGroup\":\"ap\",\"deviceType\":\"edgecore_eap101\",\"locale\":\"en\"}"
-  expect_status POST "$api/subscriberDevice/0" "$payload" 200
+    device_request POST 0 200 en
+    subscriber_device=$(jq -er '.id | select(length > 0)' "$work/body")
+    expect_rows 1 1
+    local saved
+    saved=$(saved_inventory)
+    [[ $(jq -er .id <<< "$saved") != "$subscriber_device" ]] ||
+        fail "Expected separate subscriber-device and inventory IDs"
+    assert_events device_added "$saved"
 }
-put_locale() { expect_status PUT "$api/subscriberDevice/$1" "{\"locale\":\"$2\"}" "$3"; }
 
-sub="00000000-0000-4000-8000-${run: -12}"
-venue_a="${prefix}-venue-a"; venue_b="${prefix}-venue-b"
-make_subuser "$sub"; make_venue "$venue_a" "$sub"
+delete_device() {
+    offsets "$work/before"
+    http DELETE "$api/subscriberDevice/$subscriber_device" "$1"
+}
 
-# Fresh create: canonical key/payload and persisted inventory identity.
-s1="${serial_base}01"; create_device "$s1" "$sub"
-[[ "$(inventory_count "$s1")" == 1 && "$(subscriber_count "$s1")" == 1 ]] || die "fresh create did not persist both rows"
-id1=$(inventory_id "$s1"); expect_events "$s1" 1 device_added
-events_for "$s1" | grep -F "${s1,,}" | grep -F "$id1" >/dev/null || die "create payload/key does not match persisted inventory"
+make_venue() {
+    local id=$1 owner=$2
+    sql "INSERT INTO venues (id,name,description,notes,created,modified,boards,subscriber)
+         VALUES ('$id','$id','','[]',1,1,'[]','$owner');"
+    fixture_venues+=("$id")
+}
 
-# Duplicate rejection and same/unresolved venue updates must be silent.
-expect_status POST "$api/subscriberDevice/0" "{\"name\":\"duplicate\",\"serialNumber\":\"${s1^^}\",\"subscriberId\":\"$sub\",\"deviceGroup\":\"ap\"}" 400
-expect_events "$s1" 1
-put_locale "$s1" en 200; expect_events "$s1" 1
+install_fault() {
+    local mode=$1 operation=$2 row=NEW
+    [[ $operation != DELETE ]] || row=OLD
+    fault_function="${sql_prefix}_${fixture_number}_${operation,,}_$mode"
+    if [[ $mode == deferred ]]; then
+        sql "CREATE FUNCTION $fault_function() RETURNS trigger LANGUAGE plpgsql AS \$\$
+             BEGIN RAISE EXCEPTION '${fault_function}_commit_marker'; END; \$\$;
+             CREATE CONSTRAINT TRIGGER $fault_function AFTER $operation ON inventory
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+             WHEN (lower($row.serialnumber)='$serial') EXECUTE FUNCTION $fault_function();"
+    else
+        sql "CREATE FUNCTION $fault_function() RETURNS trigger LANGUAGE plpgsql AS \$\$
+             BEGIN RETURN NULL; END; \$\$;
+             CREATE TRIGGER $fault_function BEFORE $operation ON inventory FOR EACH ROW
+             WHEN (lower($row.serialnumber)='$serial') EXECUTE FUNCTION $fault_function();"
+    fi
+}
 
-# Venue assignment, transfer, then unresolved venue preserves the saved venue.
-sql "UPDATE venues SET subscriber='' WHERE id='$venue_a';"; make_venue "$venue_b" "$sub"
-put_locale "$s1" fr 200; [[ "$(venue_of "$s1")" == "$venue_b" ]] || die "venue transfer did not persist"
-expect_events "$s1" 2 device_venue_updated
-events_for "$s1" | grep -F '"previousVenueId":"'"$venue_a"'"' >/dev/null || die "venue move missing previous venue"
+require_commit_failure() {
+    docker logs "$owprov" > "$work/owprov.log" 2>&1
+    grep -F 'Failed to commit database transaction' "$work/owprov.log" |
+        grep -F "${fault_function}_commit_marker" >/dev/null ||
+        fail "Missing transaction commit error for $fault_function"
+}
+
+command -v jq >/dev/null || fail 'jq is required'
+http GET "$api/system?command=info" 200
+offsets "$work/initial"
+[[ $(wc -l < "$work/initial") == 3 ]] || fail "Expected three partitions for $topic"
+trap cleanup EXIT
+sql "INSERT INTO operators2 (id,name,description,notes,created,modified,registrationid)
+     VALUES ('$operator','$operator','','[]',1,1,'$operator');"
+
+new_fixture
+venue_a="$operator-a"
+venue_b="$operator-b"
+make_venue "$venue_a" ''
+make_venue "$venue_b" ''
+create_device
+saved=$(saved_inventory)
+expect_venue "$saved" ''
+echo 'PASS POST create 200, both rows saved, one canonical device_added'
+
+device_request POST 0 400 en
+expect_rows 1 1
+assert_events none
+echo 'PASS duplicate POST 400, both rows retained, no event'
+
+sql "UPDATE venues SET subscriber='$subscriber' WHERE id='$venue_a';"
+device_request PUT "$subscriber_device" 200 fr
+saved=$(saved_inventory)
+expect_venue "$saved" "$venue_a"
+assert_events device_venue_updated "$saved" ''
+echo 'PASS PUT venue assignment 200, one device_venue_updated'
+
+sql "UPDATE venues SET subscriber='' WHERE id='$venue_a';
+     UPDATE venues SET subscriber='$subscriber' WHERE id='$venue_b';"
+device_request PUT "$subscriber_device" 200 de
+saved=$(saved_inventory)
+expect_venue "$saved" "$venue_b"
+assert_events device_venue_updated "$saved" "$venue_a"
+echo 'PASS PUT venue transfer 200, one device_venue_updated'
+
+device_request PUT "$subscriber_device" 200 it
+expect_venue "$(saved_inventory)" "$venue_b"
+[[ $(sql "SELECT locale FROM inventory WHERE lower(serialnumber)='$serial';") == it ]] ||
+    fail 'Same-venue PUT did not sync inventory locale'
+assert_events none
+echo 'PASS PUT same venue 200, locale saved, no event'
+
 sql "UPDATE venues SET subscriber='' WHERE id='$venue_b';"
-put_locale "$s1" de 200; [[ "$(venue_of "$s1")" == "$venue_b" ]] || die "unresolved venue overwrote saved venue"
-expect_events "$s1" 2
+device_request PUT "$subscriber_device" 200 es
+saved=$(saved_inventory)
+expect_venue "$saved" "$venue_b"
+[[ $(sql "SELECT locale FROM inventory WHERE lower(serialnumber)='$serial';") == es ]] ||
+    fail 'Unresolved-venue PUT did not sync inventory locale'
+assert_events none
+echo 'PASS PUT unresolved venue 200, saved venue preserved, no event'
 
-# Create faults: zero-row insert and deferred commit both leave no rows or events.
-for kind in before deferred; do
-  sf="${serial_base}${kind:0:1}2"; serials+=("$sf")
-  if [[ "$kind" == before ]]; then
-    sql "CREATE OR REPLACE FUNCTION ${prefix}_before() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN IF lower(NEW.serialnumber)=lower('$sf') THEN RETURN NULL; END IF; RETURN NEW; END \$\$; CREATE TRIGGER ${prefix}_before_insert BEFORE INSERT ON inventory FOR EACH ROW EXECUTE FUNCTION ${prefix}_before();"
-    triggers+=("${prefix}_before_insert")
-  else
-    sql "CREATE OR REPLACE FUNCTION ${prefix}_deferred() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN IF lower(NEW.serialnumber)=lower('$sf') THEN RAISE EXCEPTION '${prefix}_commit_marker'; END IF; RETURN NULL; END \$\$; CREATE CONSTRAINT TRIGGER ${prefix}_deferred_insert AFTER INSERT ON inventory DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${prefix}_deferred();"
-    triggers+=("${prefix}_deferred_insert")
-  fi
-  expect_status POST "$api/subscriberDevice/0" "{\"name\":\"fault\",\"serialNumber\":\"$sf\",\"subscriberId\":\"$sub\",\"deviceGroup\":\"ap\"}" 500
-  [[ "$(inventory_count "$sf")" == 0 && "$(subscriber_count "$sf")" == 0 ]] || die "$kind POST fault left rows"
-  expect_events "$sf" 0
-  sql "DROP TRIGGER IF EXISTS ${triggers[-1]} ON inventory;"; unset 'triggers[-1]'
-  create_device "$sf" "$sub"; [[ "$(inventory_count "$sf")" == 1 ]] || die "POST retry did not persist one inventory row"; expect_events "$sf" 1 device_added
+delete_device 200
+expect_rows 0 0
+assert_events device_deleted "$saved"
+echo 'PASS DELETE 200, both rows removed, one device_deleted'
+delete_device 404
+expect_rows 0 0
+assert_events none
+echo 'PASS repeated DELETE 404, both rows absent, no event'
+
+for mode in zero_row deferred; do
+    new_fixture
+    install_fault "$mode" INSERT
+    device_request POST 0 500 en
+    expect_rows 0 0
+    [[ $mode != deferred ]] || require_commit_failure
+    assert_events none
+    echo "PASS POST $mode 500, neither row saved, no event"
+    remove_fault
+    create_device
+    echo "PASS POST $mode retry 200, both rows saved, one device_added"
+
+    new_fixture
+    from="$operator-$mode-from"
+    to="$operator-$mode-to"
+    make_venue "$from" "$subscriber"
+    make_venue "$to" ''
+    create_device
+    saved=$(saved_inventory)
+    expect_venue "$saved" "$from"
+    sql "UPDATE venues SET subscriber='' WHERE id='$from';
+         UPDATE venues SET subscriber='$subscriber' WHERE id='$to';"
+    install_fault "$mode" UPDATE
+    device_request PUT "$subscriber_device" 500 fr
+    expect_rows 1 1
+    [[ $(saved_inventory) == "$saved" ]] || fail 'Failed PUT changed saved inventory identity or venue'
+    [[ $mode != deferred ]] || require_commit_failure
+    assert_events none
+    echo "PASS PUT $mode 500, original inventory venue retained, no event"
+    remove_fault
+    device_request PUT "$subscriber_device" 200 de
+    saved=$(saved_inventory)
+    expect_venue "$saved" "$to"
+    assert_events device_venue_updated "$saved" "$from"
+    echo "PASS PUT $mode retry 200, one device_venue_updated with original venue"
+
+    new_fixture
+    create_device
+    saved=$(saved_inventory)
+    install_fault "$mode" DELETE
+    delete_device 200
+    expect_rows 1 0
+    [[ $(saved_inventory) == "$saved" ]] || fail 'Failed DELETE changed the original inventory row'
+    [[ $mode != deferred ]] || require_commit_failure
+    assert_events none
+    echo "PASS DELETE $mode 200, subscriber gone, original inventory retained, no event"
+    delete_device 404
+    expect_rows 1 0
+    assert_events none
+    echo "PASS repeated DELETE after $mode 404, original inventory retained, no event"
+    remove_fault
 done
-
-# A delete failure happens after the subscriber row is removed; inventory stays and no delete publishes.
-sd="${serial_base}d3"; create_device "$sd" "$sub"; did=$(inventory_id "$sd"); expect_events "$sd" 1 device_added
-sql "CREATE OR REPLACE FUNCTION ${prefix}_before() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN IF lower(OLD.serialnumber)=lower('$sd') THEN RETURN NULL; END IF; RETURN OLD; END \$\$; CREATE TRIGGER ${prefix}_before_delete BEFORE DELETE ON inventory FOR EACH ROW EXECUTE FUNCTION ${prefix}_before();"; triggers+=("${prefix}_before_delete")
-expect_status DELETE "$api/subscriberDevice/$sd" '' 200
-[[ "$(subscriber_count "$sd")" == 0 && "$(inventory_count "$sd")" == 1 ]] || die "partial delete state differs from contract"
-expect_events "$sd" 1
-expect_status DELETE "$api/subscriberDevice/$sd" '' 404; expect_events "$sd" 1
-sql "DROP TRIGGER IF EXISTS ${triggers[-1]} ON inventory;"; unset 'triggers[-1]'
-
-# Ordinary delete emits exactly one record carrying the original persisted inventory ID.
-so="${serial_base}e4"; create_device "$so" "$sub"; oid=$(inventory_id "$so"); expect_events "$so" 1 device_added
-expect_status DELETE "$api/subscriberDevice/$so" '' 200
-[[ "$(subscriber_count "$so")" == 0 && "$(inventory_count "$so")" == 0 ]] || die "ordinary delete did not remove both rows"
-expect_events "$so" 2 device_deleted
-events_for "$so" | grep -F '"event":"device_deleted"' | grep -F "$oid" >/dev/null || die "delete payload did not retain original inventory ID"
-expect_status DELETE "$api/subscriberDevice/$so" '' 404; expect_events "$so" 2
-
-note "PASS: create, duplicate/silent updates, venue transfer, POST faults/retry, partial delete, and committed delete verified"
