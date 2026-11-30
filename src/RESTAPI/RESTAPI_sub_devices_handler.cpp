@@ -534,13 +534,14 @@ namespace OpenWifi {
 									 "serial=[{}], subscriber=[{}], deviceConfiguration=[{}].",
 									 newObject.serialNumber, newObject.subscriberId,
 									 newObject.deviceConfiguration));
-		auto &inventoryDB = StorageService()->InventoryDB();
+		auto *storage = StorageService();
+		auto &inventoryDB = storage->InventoryDB();
+		auto &venues = storage->VenueDB();
 		ProvObjects::InventoryTag inventoryRecord;
 		ProvObjects::Venue venueRecord;
 		std::string resolvedVenueId;
 		if (!newObject.subscriberId.empty() &&
-			StorageService()->VenueDB().GetRecord("subscriber", newObject.subscriberId,
-												  venueRecord)) {
+			venues.GetRecord("subscriber", newObject.subscriberId, venueRecord)) {
 			resolvedVenueId = venueRecord.info.id;
 			poco_information(Logger(),
 							 fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
@@ -557,22 +558,15 @@ namespace OpenWifi {
 		if (inventoryDB.GetRecord("serialNumber", newObject.serialNumber, inventoryRecord)) {
 			const auto inventoryId = inventoryRecord.info.id;
 			ProvObjects::InventoryTag persistedRecord;
-			std::string fromPolicy;
-			std::string fromConfiguration;
-			std::string fromVenue;
 			try {
-				auto tx = StorageService()->BeginTransaction();
+				auto tx = storage->BeginTransaction();
 				if (!inventoryDB.GetRecordForMutation(tx, inventoryId, inventoryRecord)) {
 					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
 						"failed to load existing inventory id=[{}] for serial=[{}].", inventoryId,
 						newObject.serialNumber));
 					return false;
 				}
-				persistedRecord = inventoryRecord;
-
-				fromPolicy = inventoryRecord.managementPolicy;
-				fromConfiguration = inventoryRecord.deviceConfiguration;
-				fromVenue = inventoryRecord.venue;
+				const auto before = inventoryRecord;
 				inventoryRecord.subscriber = newObject.subscriberId;
 				inventoryRecord.deviceType = newObject.deviceType;
 				inventoryRecord.managementPolicy = newObject.managementPolicy;
@@ -590,19 +584,19 @@ namespace OpenWifi {
 
 				// MySQL can report zero rows for an exactly identical projected update.
 				const auto unchanged = inventoryDB.IsMySQL() &&
-					inventoryRecord.info.modified == persistedRecord.info.modified &&
-					inventoryRecord.subscriber == persistedRecord.subscriber &&
-					inventoryRecord.deviceType == persistedRecord.deviceType &&
-					inventoryRecord.managementPolicy == persistedRecord.managementPolicy &&
-					inventoryRecord.deviceConfiguration == persistedRecord.deviceConfiguration &&
-					inventoryRecord.deviceRules.rcOnly == persistedRecord.deviceRules.rcOnly &&
-					inventoryRecord.deviceRules.rrm == persistedRecord.deviceRules.rrm &&
+					inventoryRecord.info.modified == before.info.modified &&
+					inventoryRecord.subscriber == before.subscriber &&
+					inventoryRecord.deviceType == before.deviceType &&
+					inventoryRecord.managementPolicy == before.managementPolicy &&
+					inventoryRecord.deviceConfiguration == before.deviceConfiguration &&
+					inventoryRecord.deviceRules.rcOnly == before.deviceRules.rcOnly &&
+					inventoryRecord.deviceRules.rrm == before.deviceRules.rrm &&
 					inventoryRecord.deviceRules.firmwareUpgrade ==
-						persistedRecord.deviceRules.firmwareUpgrade &&
-					inventoryRecord.state == persistedRecord.state &&
-					inventoryRecord.locale == persistedRecord.locale &&
-					inventoryRecord.realMacAddress == persistedRecord.realMacAddress &&
-					inventoryRecord.venue == persistedRecord.venue;
+						before.deviceRules.firmwareUpgrade &&
+					inventoryRecord.state == before.state &&
+					inventoryRecord.locale == before.locale &&
+					inventoryRecord.realMacAddress == before.realMacAddress &&
+					inventoryRecord.venue == before.venue;
 				if (!unchanged &&
 					!inventoryDB.UpdateRecord(tx, "id", inventoryRecord.info.id, inventoryRecord)) {
 					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
@@ -618,16 +612,31 @@ namespace OpenWifi {
 					return false;
 				}
 				if (unchanged) {
-					persistedRecord = inventoryRecord;
+					persistedRecord = before;
 				}
-				if (fromVenue != persistedRecord.venue) {
+				if (!MoveUsage(tx, storage->PolicyDB(), inventoryDB, before.managementPolicy,
+							   persistedRecord.managementPolicy, inventoryId) ||
+					!MoveUsage(tx, storage->ConfigurationDB(), inventoryDB, before.deviceConfiguration,
+							   persistedRecord.deviceConfiguration, inventoryId) ||
+					!inventoryDB.MovePlacement(tx, before, persistedRecord)) {
+					return false;
+				}
+				if (before.venue == persistedRecord.venue) {
+					// Preserve the same-venue repair for legacy inventory with a missing membership.
+					// A missing venue row remains acceptable for an unchanged placement.
+					if (!venues.ManipulateVectorMember(tx, &ProvObjects::Venue::devices,
+													   persistedRecord.venue, inventoryId, true) &&
+						tx.HasFailed()) {
+						return false;
+					}
+				} else {
 					const auto entityId = inventoryDB.ResolveLifecycleEntity(persistedRecord, &tx);
 					if (!entityId) {
 						return false;
 					}
-					tx.AfterCommit([persistedRecord, fromVenue, entityId = *entityId]() {
+					tx.AfterCommit([persistedRecord, previousVenue = before.venue, entityId = *entityId]() {
 						PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated,
-															persistedRecord, entityId, fromVenue);
+													persistedRecord, entityId, previousVenue);
 					});
 				}
 				if (!tx.Commit()) {
@@ -643,12 +652,6 @@ namespace OpenWifi {
 			}
 
 			SerialNumberCache()->AddSerialNumber(newObject.serialNumber, newObject.deviceType);
-			MoveUsage(StorageService()->PolicyDB(), inventoryDB, fromPolicy,
-					  inventoryRecord.managementPolicy, inventoryRecord.info.id);
-			MoveUsage(StorageService()->ConfigurationDB(), inventoryDB, fromConfiguration,
-					  inventoryRecord.deviceConfiguration, inventoryRecord.info.id);
-			ManageMembership(StorageService()->VenueDB(), &ProvObjects::Venue::devices, fromVenue,
-							 inventoryRecord.venue, inventoryRecord.info.id);
 
 			poco_information(Logger(),
 							 fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
@@ -677,7 +680,7 @@ namespace OpenWifi {
 
 		ProvObjects::InventoryTag persistedRecord;
 		try {
-			auto tx = StorageService()->BeginTransaction();
+			auto tx = storage->BeginTransaction();
 			if (!inventoryDB.CreateRecord(tx, inventoryRecord) ||
 				!inventoryDB.GetRecordForMutation(tx, inventoryRecord.info.id, persistedRecord)) {
 				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to create or reload "
@@ -686,6 +689,12 @@ namespace OpenWifi {
 			}
 			const auto entityId = inventoryDB.ResolveLifecycleEntity(persistedRecord, &tx);
 			if (!entityId) {
+				return false;
+			}
+			const auto &id = persistedRecord.info.id;
+			if (!MoveUsage(tx, storage->PolicyDB(), inventoryDB, "", persistedRecord.managementPolicy, id) ||
+				!MoveUsage(tx, storage->ConfigurationDB(), inventoryDB, "", persistedRecord.deviceConfiguration, id) ||
+				!inventoryDB.MovePlacement(tx, {}, persistedRecord)) {
 				return false;
 			}
 			tx.AfterCommit([persistedRecord, entityId = *entityId]() {
@@ -710,12 +719,6 @@ namespace OpenWifi {
 											   inventoryRecord.deviceConfiguration));
 
 		SerialNumberCache()->AddSerialNumber(newObject.serialNumber, newObject.deviceType);
-		MoveUsage(StorageService()->PolicyDB(), inventoryDB, "", inventoryRecord.managementPolicy,
-				  inventoryRecord.info.id);
-		MoveUsage(StorageService()->ConfigurationDB(), inventoryDB, "",
-				  inventoryRecord.deviceConfiguration, inventoryRecord.info.id);
-		ManageMembership(StorageService()->VenueDB(), &ProvObjects::Venue::devices, "",
-						 inventoryRecord.venue, inventoryRecord.info.id);
 		poco_information(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
 											   "completed serial=[{}], inventoryId=[{}].",
 											   newObject.serialNumber, inventoryRecord.info.id));

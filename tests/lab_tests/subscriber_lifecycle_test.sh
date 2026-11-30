@@ -31,6 +31,7 @@ operator="lab-$run_id"
 device_type=edgecore_eap101
 fixture_number=0
 fault_function=""
+fault_table=inventory
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 declare -a fixture_serials=() fixture_users=() fixture_venues=() fixture_entities=() fixture_configs=()
@@ -58,9 +59,10 @@ http() {
 
 remove_fault() {
     if [[ -n $fault_function ]]; then
-        sql "DROP TRIGGER IF EXISTS $fault_function ON inventory;
+        sql "DROP TRIGGER IF EXISTS $fault_function ON $fault_table;
              DROP FUNCTION IF EXISTS $fault_function();"
         fault_function=""
+        fault_table=inventory
     fi
 }
 
@@ -386,11 +388,16 @@ expect_venue "$saved" "$venue_b"
 assert_events device_venue_updated "$saved" "$venue_a" "$entity_b"
 echo 'PASS PUT venue transfer 200, one device_venue_updated with the nested venue owning entity'
 
+# A same-venue update previously repaired a missing venue membership.
+id=$(jq -er .id <<< "$saved")
+sql "UPDATE venues SET devices=(devices::jsonb - '$id')::text WHERE id='$venue_b';"
 device_request PUT "$subscriber_device" 200 it
 expect_venue "$(saved_inventory)" "$venue_b"
 [[ $(sql "SELECT locale FROM inventory WHERE lower(serialnumber)='$serial';") == it ]] ||
     fail 'Same-venue PUT did not sync inventory locale'
 assert_events none
+[[ $(sql "SELECT count(*) FROM venues WHERE id='$venue_b' AND devices::jsonb ? '$id';") == 1 ]] ||
+    fail 'Same-venue PUT did not repair the missing membership'
 echo 'PASS PUT same venue 200, locale saved, no event'
 
 sql "UPDATE venues SET subscriber='' WHERE id='$venue_b';"
@@ -410,6 +417,41 @@ delete_device 404
 expect_rows 0 0
 assert_events none
 echo 'PASS repeated DELETE 404, both rows absent, no event'
+
+# Fail a venue membership write after the inventory write succeeds.
+new_fixture
+from="$operator-membership-from"
+to="$operator-membership-to"
+make_venue "$from" "$subscriber" "$entity_a"
+make_venue "$to" '' "$entity_b"
+create_device "$entity_a"
+saved=$(saved_inventory)
+id=$(jq -er .id <<< "$saved")
+sql "UPDATE venues SET subscriber='' WHERE id='$from';
+     UPDATE venues SET subscriber='$subscriber' WHERE id='$to';"
+
+fault_function="${sql_prefix}_membership"
+fault_table=venues
+sql "CREATE FUNCTION $fault_function() RETURNS trigger LANGUAGE plpgsql AS \$\$
+     BEGIN RETURN NULL; END; \$\$;
+     CREATE TRIGGER $fault_function BEFORE UPDATE OF devices ON venues FOR EACH ROW
+     WHEN (NEW.id='$to' AND OLD.devices IS DISTINCT FROM NEW.devices)
+     EXECUTE FUNCTION $fault_function();"
+device_request PUT "$subscriber_device" 500 fr
+expect_rows 1 1
+[[ $(saved_inventory) == "$saved" ]] || fail 'Failed membership change did not roll back inventory'
+[[ $(sql "SELECT id FROM venues WHERE id IN ('$from','$to') AND devices::jsonb ? '$id';") == "$from" ]] ||
+    fail 'Failed membership change did not retain the original venue membership'
+assert_events none
+echo 'PASS subscriber PUT rolled back inventory and venue membership when the membership write failed'
+
+new_fixture
+sql "UPDATE venues SET subscriber='$subscriber' WHERE id='$to';"
+device_request POST 0 500 en
+expect_rows 0 0
+assert_events none
+remove_fault
+echo 'PASS subscriber POST did not save inventory or publish an event when the membership write failed'
 
 for mode in zero_row deferred; do
     new_fixture
