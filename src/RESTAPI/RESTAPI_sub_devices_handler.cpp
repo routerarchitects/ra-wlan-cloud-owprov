@@ -20,21 +20,16 @@
 #include "sdks/SDK_gw.h"
 #include "sdks/SDK_sec.h"
 #include <algorithm>
-#include <set>
 
 namespace OpenWifi {
 	void RESTAPI_sub_devices_handler::CleanupSubscriberConfigurationRecord(
-		const std::string &deviceConfiguration, const std::string &inventoryId) {
+		const std::string &deviceConfiguration) {
 		if (deviceConfiguration.empty()) {
 			return;
 		}
 
 		auto &configurationDB = StorageService()->ConfigurationDB();
 
-		if (!inventoryId.empty()) {
-			configurationDB.DeleteInUse("id", deviceConfiguration,
-										StorageService()->InventoryDB().Prefix(), inventoryId);
-		}
 
 		// Only delete dedicated subscriber configuration records. Never delete administrator templates.
 		ProvObjects::DeviceConfiguration configRecord;
@@ -261,7 +256,7 @@ namespace OpenWifi {
 		if (rawObject->has("configuration") && updateObject.configuration.empty() &&
 			!beforeUpdate.deviceConfiguration.empty() &&
 			existingObject.deviceConfiguration.empty()) {
-			CleanupSubscriberConfigurationRecord(beforeUpdate.deviceConfiguration, "");
+			CleanupSubscriberConfigurationRecord(beforeUpdate.deviceConfiguration);
 		}
 
 		const auto hasDeviceConfigurationReferenceChange =
@@ -543,7 +538,8 @@ namespace OpenWifi {
 		ProvObjects::InventoryTag inventoryRecord;
 		ProvObjects::Venue venueRecord;
 		std::string resolvedVenueId;
-		if (StorageService()->VenueDB().GetRecord("subscriber", newObject.subscriberId,
+		if (!newObject.subscriberId.empty() &&
+			StorageService()->VenueDB().GetRecord("subscriber", newObject.subscriberId,
 												  venueRecord)) {
 			resolvedVenueId = venueRecord.info.id;
 			poco_information(Logger(),
@@ -733,93 +729,19 @@ namespace OpenWifi {
 		ReturnObject(answer);
 	}
 
-	void RESTAPI_sub_devices_handler::CleanupInventoryAssociations(
-		const ProvObjects::InventoryTag &inventoryRecord) {
-		MoveUsage(StorageService()->PolicyDB(), StorageService()->InventoryDB(),
-				  inventoryRecord.managementPolicy, "", inventoryRecord.info.id);
-		MoveUsage(StorageService()->LocationDB(), StorageService()->InventoryDB(),
-				  inventoryRecord.location, "", inventoryRecord.info.id);
-		MoveUsage(StorageService()->ContactDB(), StorageService()->InventoryDB(),
-				  inventoryRecord.contact, "", inventoryRecord.info.id);
-		ManageMembership(StorageService()->EntityDB(), &ProvObjects::Entity::devices,
-						 inventoryRecord.entity, "", inventoryRecord.info.id);
-		ManageMembership(StorageService()->VenueDB(), &ProvObjects::Venue::devices,
-						 inventoryRecord.venue, "", inventoryRecord.info.id);
-	}
-
-	void RESTAPI_sub_devices_handler::DeleteInventoryForSubscriberDevice(
-		const ProvObjects::SubscriberDevice &existingObject) {
-		auto &inventoryDB = StorageService()->InventoryDB();
-		ProvObjects::InventoryTag inventoryRecord;
-		if (!inventoryDB.GetRecord("serialNumber", existingObject.serialNumber,
-													   inventoryRecord)) {
-			CleanupSubscriberConfigurationRecord(existingObject.deviceConfiguration, "");
-			return;
-		}
-
-		auto entityId = inventoryDB.ResolveLifecycleEntity(inventoryRecord);
-		if (!entityId) {
-			return;
-		}
-
-		std::set<std::string> configurationsToCleanup;
-		if (!existingObject.deviceConfiguration.empty()) {
-			configurationsToCleanup.insert(existingObject.deviceConfiguration);
-		}
-		if (!inventoryRecord.deviceConfiguration.empty()) {
-			configurationsToCleanup.insert(inventoryRecord.deviceConfiguration);
-		}
-
-		CleanupInventoryAssociations(inventoryRecord);
-		for (const auto &deviceConfiguration : configurationsToCleanup) {
-			CleanupSubscriberConfigurationRecord(deviceConfiguration, inventoryRecord.info.id);
-		}
-		try {
-			auto tx = StorageService()->BeginTransaction();
-			ProvObjects::InventoryTag deletedRecord;
-			if (!inventoryDB.GetRecordForMutation(tx, inventoryRecord.info.id, deletedRecord)) {
-				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to reload "
-					"inventory [{}] for serial [{}].", inventoryRecord.info.id,
-					existingObject.serialNumber));
-				return;
-			}
-			if (deletedRecord.venue != inventoryRecord.venue || deletedRecord.entity != inventoryRecord.entity) {
-				entityId = inventoryDB.ResolveLifecycleEntity(deletedRecord, &tx);
-			}
-			if (!entityId || !inventoryDB.DeleteRecord(tx, "id", deletedRecord.info.id)) {
-				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to delete "
-					"inventory [{}] for serial [{}].", inventoryRecord.info.id,
-					existingObject.serialNumber));
-				return;
-			}
-			tx.AfterCommit([deletedRecord, entityId = *entityId]() {
-				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, deletedRecord, entityId);
-			});
-			if (!tx.Commit()) {
-				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to commit "
-					"inventory deletion [{}] for serial [{}].", inventoryRecord.info.id,
-					existingObject.serialNumber));
-				return;
-			}
-		} catch (const Poco::Exception &e) {
-			Logger().log(e);
-			return;
-		}
-		SerialNumberCache()->DeleteSerialNumber(existingObject.serialNumber);
-	}
-
 	bool
 	RESTAPI_sub_devices_handler::StartMonitoring(const ProvObjects::SubscriberDevice &newObject) {
 		std::string newObjectDeviceGroup = newObject.deviceGroup;
 		Poco::toLowerInPlace(newObjectDeviceGroup);
-		if (newObjectDeviceGroup != "olg") {
+		if (newObjectDeviceGroup != "olg" || newObject.subscriberId.empty()) {
 			return true;
 		}
 
 		std::string venueId;
 		std::string venueName;
 		ProvObjects::Venue venueRecord;
-		if (StorageService()->VenueDB().GetRecord("subscriber", newObject.subscriberId,
+		if (!newObject.subscriberId.empty() &&
+			StorageService()->VenueDB().GetRecord("subscriber", newObject.subscriberId,
 												  venueRecord)) {
 			venueId = venueRecord.info.id;
 			venueName = venueRecord.info.name;
@@ -900,7 +822,7 @@ namespace OpenWifi {
 		const ProvObjects::SubscriberDevice &existingObject) {
 		std::string existingObjectDeviceGroup = existingObject.deviceGroup;
 		Poco::toLowerInPlace(existingObjectDeviceGroup);
-		if (existingObjectDeviceGroup != "olg") {
+		if (existingObjectDeviceGroup != "olg" || existingObject.subscriberId.empty()) {
 			return true;
 		}
 
@@ -984,15 +906,69 @@ namespace OpenWifi {
 		} else if (!ValidateDeleteRequest(deviceIdOrSerial, existingObject)) {
 			return;
 		}
-		if (!StopMonitoring(existingObject)) {
-			return;
+		try {
+			auto tx = StorageService()->BeginTransaction();
+			auto &inventoryDB = StorageService()->InventoryDB();
+			ProvObjects::InventoryTag inventory;
+			const bool hasInventory = inventoryDB.GetRecord(tx, "serialNumber", existingObject.serialNumber, inventory);
+			if (tx.HasFailed() ||
+				(hasInventory && !inventoryDB.GetRecordForMutation(tx, inventory.info.id, inventory))) {
+				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+			}
+
+			std::optional<std::string> entityId;
+			if (hasInventory) {
+				entityId = inventoryDB.ResolveLifecycleEntity(inventory, &tx);
+				if (!entityId) {
+					if (tx.HasFailed()) {
+						return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+					}
+					return BadRequest(RESTAPI::Errors::CouldNotBeDeleted,
+									  "Repair the inventory venue ownership before deleting this device.");
+				}
+			}
+
+			ProvObjects::SubscriberDevice lockedDevice;
+			if (!DB_.GetRecordForMutation(tx, existingObject.info.id, lockedDevice)) {
+				if (tx.HasFailed()) {
+					return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+				}
+				return NotFound();
+			}
+			if (lockedDevice.serialNumber != existingObject.serialNumber ||
+				lockedDevice.subscriberId != existingObject.subscriberId ||
+				lockedDevice.operatorId != existingObject.operatorId ||
+				lockedDevice.deviceGroup != existingObject.deviceGroup) {
+				return BadRequest(RESTAPI::Errors::StillInUse, "Subscriber device changed. Retry the request.");
+			}
+
+			if (!DB_.DeleteRecord(tx, "id", lockedDevice.info.id) ||
+				(hasInventory && (!inventoryDB.DeleteRecord(tx, "id", inventory.info.id) ||
+								  !inventoryDB.CleanupAssociations(tx, inventory))) ||
+				!inventoryDB.CleanupConfiguration(tx, lockedDevice.deviceConfiguration, inventory.info.id) ||
+				(hasInventory && inventory.deviceConfiguration != lockedDevice.deviceConfiguration &&
+				 !inventoryDB.CleanupConfiguration(tx, inventory.deviceConfiguration, inventory.info.id))) {
+				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+			}
+			if (hasInventory) {
+				tx.AfterCommit([inventory, entityId = *entityId]() {
+					SerialNumberCache()->DeleteSerialNumber(inventory.serialNumber);
+					PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, inventory, entityId);
+				});
+			}
+			if (!tx.Commit()) {
+				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+			}
+			existingObject = std::move(lockedDevice);
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
+			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		}
 
-		if (!DB_.DeleteRecord("id", existingObject.info.id)) {
-			BadRequest(RESTAPI::Errors::NoRecordsDeleted);
-			return;
+		if (!StopMonitoring(existingObject)) {
+			poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to stop monitoring for [{}].",
+											   existingObject.serialNumber));
 		}
-		DeleteInventoryForSubscriberDevice(existingObject);
 
 		if (!SDK::GW::Device::Delete(this, existingObject.serialNumber)) {
 			poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to delete serial "

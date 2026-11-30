@@ -585,6 +585,22 @@ func TestPropertyScopeAuthorizationRegressions(t *testing.T) {
 			_, _, _ = client.DoRequest("DELETE", "/subscriberDevice/"+serialB, rootToken, nil)
 		}()
 
+		assertVenue := func(serial, want string) {
+			t.Helper()
+			status, body, err := client.DoRequest("GET", "/inventory/"+serial, rootToken, nil)
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("read Inventory %s: status=%d err=%v body=%s", serial, status, err, string(body))
+			}
+			var inventory struct {
+				Venue string `json:"venue"`
+			}
+			if err := json.Unmarshal(body, &inventory); err != nil || inventory.Venue != want {
+				t.Fatalf("Inventory %s venue = %q, want %q: err=%v body=%s", serial, inventory.Venue, want, err, string(body))
+			}
+		}
+		assertVenue(serialA, venueA)
+		assertVenue(serialB, venueB)
+
 		path := fmt.Sprintf("/subscriberDevice?operatorId=%s&select=%s,%s", operator.ID, deviceA, deviceB)
 		status, body, err = client.DoRequest("GET", path, testToken, nil)
 		if err != nil || status != http.StatusOK {

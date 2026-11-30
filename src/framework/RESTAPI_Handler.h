@@ -812,6 +812,7 @@ namespace OpenWifi {
 
 	  protected:
 		// Reuse the ownership-checked device in GET/DELETE (subscriber_rbac.md 4.3.2).
+		std::optional<ProvObjects::InventoryTag> InventoryAuthorizationSnapshot_;
 		ProvObjects::SubscriberDevice MemoizedSubscriberDevice_;
 		bool MemoizedDeviceLoaded_ = false;
 		bool InternalServiceAuthenticated_ = false;

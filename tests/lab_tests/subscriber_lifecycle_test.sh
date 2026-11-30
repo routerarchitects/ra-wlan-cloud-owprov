@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the public subscriber API against the disposable workflow services.
+# Exercise inventory lifecycle events against the disposable workflow services.
 set -euo pipefail
 
 fail() {
@@ -33,7 +33,7 @@ fixture_number=0
 fault_function=""
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
-declare -a fixture_serials=() fixture_users=() fixture_venues=() fixture_entities=()
+declare -a fixture_serials=() fixture_users=() fixture_venues=() fixture_entities=() fixture_configs=()
 
 sql() {
     docker exec -i "$postgres" psql -XqAt -v ON_ERROR_STOP=1 \
@@ -77,6 +77,9 @@ cleanup() {
     done
     for value in "${fixture_entities[@]}"; do
         sql "DELETE FROM entities WHERE id='$value';" || cleanup_failed=1
+    done
+    for value in "${fixture_configs[@]}"; do
+        sql "DELETE FROM configurations WHERE id='$value';" || cleanup_failed=1
     done
     for value in "${fixture_users[@]}"; do
         curl -kfsS --max-time 10 -X DELETE -H "Authorization: Bearer $token" \
@@ -252,6 +255,41 @@ make_venue() {
     fixture_venues+=("$id")
 }
 
+attach_test_configuration() {
+    local id
+    id=$(jq -er .id <<< "$saved")
+    config="$operator-config-$fixture_number"
+    fixture_configs+=("$config")
+    sql "INSERT INTO configurations
+            (id,name,description,notes,created,modified,configuration,deviceTypes,inUse,
+             subscriberOnly,entity,venue,subscriber)
+         VALUES ('$config','$config','','[]',1,1,'[]','[]','[\"inv:$id\"]',true,'','','');
+         UPDATE inventory SET deviceconfiguration='$config' WHERE id='$id';"
+}
+
+assert_delete_state() {
+    local venue=$1 expected=$2 id
+    id=$(jq -er .id <<< "$saved")
+    [[ $(sql "SELECT count(*) FROM venues WHERE id='$venue' AND devices::jsonb ? '$id';") == "$expected" ]] ||
+        fail "Unexpected venue membership for $serial"
+    [[ $(sql "SELECT count(*) FROM configurations WHERE id='$config' AND inuse::jsonb ? 'inv:$id';") == "$expected" ]] ||
+        fail "Unexpected configuration state for $serial"
+    [[ $(sql "SELECT count(*) FROM inventory WHERE id='$id' AND deviceconfiguration='$config';") == "$expected" ]] ||
+        fail "Unexpected inventory configuration reference for $serial"
+}
+
+admin_create() {
+    local status=$1 venue=$2
+    offsets "$work/before"
+    http POST "$api/inventory/$serial" "$status" \
+        "{\"name\":\"lifecycle lab\",\"serialNumber\":\"$serial\",\"venue\":\"$venue\",\"deviceType\":\"$device_type\",\"devClass\":\"any\"}"
+}
+
+admin_delete() {
+    offsets "$work/before"
+    http DELETE "$api/inventory/$serial" "$1"
+}
+
 reject_venue_change() {
     local id=$1 field=$2 target=$3 body
     body=$(jq -cn --arg field "$field" --arg target "$target" '{($field): $target}')
@@ -276,6 +314,14 @@ install_fault() {
              CREATE TRIGGER $fault_function BEFORE $operation ON inventory FOR EACH ROW
              WHEN (lower($row.serialnumber)='$serial') EXECUTE FUNCTION $fault_function();"
     fi
+}
+
+rewrite_saved_platform() {
+    fault_function="${sql_prefix}_${fixture_number}_platform"
+    sql "CREATE FUNCTION $fault_function() RETURNS trigger LANGUAGE plpgsql AS \$\$
+         BEGIN NEW.platform='OLG'; RETURN NEW; END; \$\$;
+         CREATE TRIGGER $fault_function BEFORE INSERT ON inventory FOR EACH ROW
+         WHEN (lower(NEW.serialnumber)='$serial') EXECUTE FUNCTION $fault_function();"
 }
 
 require_commit_failure() {
@@ -404,20 +450,64 @@ for mode in zero_row deferred; do
     echo "PASS PUT $mode retry 200, one device_venue_updated with original venue"
 
     new_fixture
-    create_device
+    delete_venue="$operator-$mode-delete"
+    make_venue "$delete_venue" "$subscriber" "$entity_a"
+    create_device "$entity_a"
     saved=$(saved_inventory)
+    attach_test_configuration
+    assert_delete_state "$delete_venue" 1
     install_fault "$mode" DELETE
-    delete_device 200
-    expect_rows 1 0
+    delete_device 500
+    expect_rows 1 1
     [[ $(saved_inventory) == "$saved" ]] || fail 'Failed DELETE changed the original inventory row'
+    assert_delete_state "$delete_venue" 1
     [[ $mode != deferred ]] || require_commit_failure
     assert_events none
-    echo "PASS DELETE $mode 200, subscriber gone, original inventory retained, no event"
-    delete_device 404
-    expect_rows 1 0
-    assert_events none
-    echo "PASS repeated DELETE after $mode 404, original inventory retained, no event"
+    echo "PASS subscriber DELETE $mode rolled back both rows, membership and configuration"
     remove_fault
+    delete_device 200
+    expect_rows 0 0
+    assert_delete_state "$delete_venue" 0
+    assert_events device_deleted "$saved" '' "$entity_a"
+    echo "PASS subscriber DELETE retry $mode removed both rows, membership and configuration"
+
+    next_serial
+    install_fault "$mode" INSERT
+    admin_create 500 "$venue_a"
+    expect_rows 0 0
+    [[ $mode != deferred ]] || require_commit_failure
+    assert_events none
+    echo "PASS admin POST $mode left no inventory or lifecycle event"
+    remove_fault
+    admin_create 200 "$venue_a"
+    expect_rows 1 0
+    saved=$(saved_inventory)
+    assert_events device_added "$saved" '' "$entity_a"
+    attach_test_configuration
+    assert_delete_state "$venue_a" 1
+    install_fault "$mode" UPDATE
+    offsets "$work/before"
+    http PUT "$api/inventory/$serial" 500 "{\"venue\":\"$venue_b\",\"devClass\":\"any\"}"
+    expect_venue "$(saved_inventory)" "$venue_a"
+    assert_delete_state "$venue_a" 1
+    [[ $mode != deferred ]] || require_commit_failure
+    assert_events none
+    echo "PASS admin PUT $mode preserved placement and configuration without publishing"
+    remove_fault
+
+    install_fault "$mode" DELETE
+    admin_delete 500
+    expect_rows 1 0
+    assert_delete_state "$venue_a" 1
+    [[ $mode != deferred ]] || require_commit_failure
+    assert_events none
+    echo "PASS admin DELETE $mode preserved inventory, membership and configuration"
+    remove_fault
+    admin_delete 200
+    expect_rows 0 0
+    assert_delete_state "$venue_a" 0
+    assert_events device_deleted "$saved" '' "$entity_a"
+    echo "PASS admin DELETE retry $mode removed inventory, membership and configuration"
 done
 
 next_serial
@@ -444,3 +534,101 @@ device_request POST 0 500 en
 expect_rows 0 0
 assert_events none
 echo 'PASS conflicting venue ownership rejected without saving inventory or publishing'
+
+# Delay only the first update, giving both requests time to observe the original
+# placement on implementations that read the inventory row before locking it.
+next_serial
+rewrite_saved_platform
+admin_create 200 "$venue_a"
+saved=$(saved_inventory)
+[[ $(jq -er .platform <<< "$saved") == OLG ]] || fail 'Admin create fixture did not change saved platform'
+assert_events device_added "$saved" '' "$entity_a"
+remove_fault
+echo 'PASS admin POST published one device_added with the saved platform'
+fault_function="${sql_prefix}_${fixture_number}_move"
+sql "CREATE FUNCTION $fault_function() RETURNS trigger LANGUAGE plpgsql AS \$\$
+     BEGIN IF OLD.venue='$venue_a' THEN PERFORM pg_sleep(0.6); END IF; RETURN NEW; END; \$\$;
+     CREATE TRIGGER $fault_function BEFORE UPDATE ON inventory FOR EACH ROW
+     WHEN (lower(NEW.serialnumber)='$serial') EXECUTE FUNCTION $fault_function();"
+offsets "$work/before"
+for request in first second; do
+    curl -kfsS --max-time 15 -X PUT -H "Authorization: Bearer $token" \
+         -H 'Content-Type: application/json' --data "{\"venue\":\"$venue_b\",\"devClass\":\"any\"}" \
+         "$api/inventory/$serial" > "$work/move-$request" &
+    if [[ $request == first ]]; then
+        first_move=$!
+    else
+        second_move=$!
+    fi
+done
+wait "$first_move"
+wait "$second_move"
+remove_fault
+saved=$(saved_inventory)
+expect_venue "$saved" "$venue_b"
+assert_events device_venue_updated "$saved" "$venue_a" "$entity_b"
+id=$(jq -er .id <<< "$saved")
+[[ $(sql "SELECT id FROM venues WHERE id IN ('$venue_a','$venue_b') AND devices::jsonb ? '$id';") == "$venue_b" ]] ||
+    fail 'Concurrent update left incorrect venue memberships'
+echo 'PASS concurrent same-destination admin PUTs published one move and saved one membership'
+
+# Model an older installation with a missing parent by breaking a disposable venue
+# after a valid device was saved. Restore the parent and verify that DELETE retries.
+new_fixture
+legacy_venue="$operator-legacy"
+make_venue "$legacy_venue" "$subscriber" '' "$venue_parent"
+create_device "$entity_b"
+saved=$(saved_inventory)
+attach_test_configuration
+sql "UPDATE venues SET parent='$operator-missing-parent' WHERE id='$legacy_venue';"
+delete_device 400
+jq -er '.ErrorDescription | contains("Repair the inventory venue ownership")' "$work/body" >/dev/null
+expect_rows 1 1
+assert_delete_state "$legacy_venue" 1
+assert_events none
+sql "UPDATE venues SET parent='$venue_parent' WHERE id='$legacy_venue';"
+delete_device 200
+expect_rows 0 0
+assert_delete_state "$legacy_venue" 0
+assert_events device_deleted "$saved" '' "$entity_b"
+echo 'PASS subscriber DELETE reported invalid legacy ownership and succeeded after repair'
+
+next_serial
+legacy_venue="$operator-admin-legacy"
+make_venue "$legacy_venue" '' '' "$venue_parent"
+admin_create 200 "$legacy_venue"
+saved=$(saved_inventory)
+assert_events device_added "$saved" '' "$entity_b"
+attach_test_configuration
+sql "UPDATE venues SET entity='$entity_a' WHERE id='$legacy_venue';"
+admin_delete 400
+jq -er '.ErrorDescription | contains("Repair the inventory venue ownership")' "$work/body" >/dev/null
+expect_rows 1 0
+assert_delete_state "$legacy_venue" 1
+assert_events none
+sql "UPDATE venues SET entity='' WHERE id='$legacy_venue';"
+admin_delete 200
+expect_rows 0 0
+assert_delete_state "$legacy_venue" 0
+assert_events device_deleted "$saved" '' "$entity_b"
+echo 'PASS admin DELETE reported conflicting legacy ownership and succeeded after repair'
+
+# Save a value different from what the discovery code proposed. The Kafka
+# event must use the row PostgreSQL persisted.
+next_serial
+rewrite_saved_platform
+offsets "$work/before"
+ping=$(jq -cn --arg sn "$serial" --arg type "$device_type"     '{payload:{ping:{serialNumber:$sn,compatible:$type,connectionIp:"192.0.2.10",locale:"en"}}}')
+printf '%s\t%s\n' "$serial" "$ping" | docker exec -i "$kafka" /opt/kafka/bin/kafka-console-producer.sh \
+    --bootstrap-server localhost:9092 --topic connection --property parse.key=true \
+    --property key.separator=$'\t'
+deadline=$((SECONDS + 20))
+until [[ $(rows inventory) == 1 ]]; do
+    (( SECONDS < deadline )) || fail 'AutoDiscovery did not save inventory'
+    sleep 1
+done
+saved=$(saved_inventory)
+[[ $(jq -er .platform <<< "$saved") == OLG ]] || fail 'AutoDiscovery fixture did not change saved platform'
+assert_events device_added "$saved"
+remove_fault
+echo 'PASS AutoDiscovery published one device_added with the saved platform'

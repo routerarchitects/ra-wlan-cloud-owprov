@@ -179,38 +179,51 @@ namespace OpenWifi {
 	InventoryDB::InventoryDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L)
 		: DB(T, "inventory", InventoryDB_Fields, InventoryDB_Indexes, P, L, "inv") {}
 
-	bool InventoryDB::GetRecordForMutation(DbTransaction &tx, const std::string &id,
-												   ProvObjects::InventoryTag &record) {
-		if (Type_ == OpenWifi::DBType::pgsql) {
-			return GetRecordForUpdate(tx, "id", id, record);
-		}
+	bool InventoryDB::MovePlacement(DbTransaction &tx, const ProvObjects::InventoryTag &before,
+									const ProvObjects::InventoryTag &after) {
+		auto &entities = StorageService()->EntityDB();
+		auto &venues = StorageService()->VenueDB();
+		const auto &id = before.info.id.empty() ? after.info.id : before.info.id;
+		return (before.entity == after.entity ||
+				(entities.ManipulateVectorMember(tx, &ProvObjects::Entity::devices, before.entity, id, false) &&
+				 entities.ManipulateVectorMember(tx, &ProvObjects::Entity::devices, after.entity, id, true))) &&
+			   (before.venue == after.venue ||
+				(venues.ManipulateVectorMember(tx, &ProvObjects::Venue::devices, before.venue, id, false) &&
+				 venues.ManipulateVectorMember(tx, &ProvObjects::Venue::devices, after.venue, id, true)));
+	}
 
-		if (Type_ == OpenWifi::DBType::mysql) {
-			try {
-				auto lookupId = id;
-				Poco::Data::Statement lock(tx.Session());
-				std::string lockedId;
-				lock << "SELECT id FROM inventory WHERE id = ? FOR UPDATE",
-					Poco::Data::Keywords::into(lockedId), Poco::Data::Keywords::use(lookupId);
-				if (lock.execute() != 1) {
-					return false;
-				}
-			} catch (const Poco::Exception &e) {
-				Logger().log(e);
-				tx.MarkFailed(e);
-				return false;
-			} catch (const std::exception &e) {
-				Logger().error("Inventory mutation lock failed: " + std::string(e.what()));
-				tx.MarkFailed("", e.what());
-				return false;
-			} catch (...) {
-				Logger().error("Inventory mutation lock failed: unknown exception");
-				tx.MarkFailed();
-				return false;
-			}
-		}
+	bool InventoryDB::CleanupAssociations(DbTransaction &tx, const ProvObjects::InventoryTag &record) {
+		auto *storage = StorageService();
+		const auto reference = Prefix() + ":" + record.info.id;
+		return storage->PolicyDB().ManipulateVectorMember(tx, &ProvObjects::ManagementPolicy::inUse,
+														 record.managementPolicy, reference, false) &&
+			   storage->LocationDB().ManipulateVectorMember(tx, &ProvObjects::Location::inUse,
+														   record.location, reference, false) &&
+			   storage->ContactDB().ManipulateVectorMember(tx, &ProvObjects::Contact::inUse,
+														  record.contact, reference, false) &&
+			   MovePlacement(tx, record, {});
+	}
 
-		return GetRecord(tx, "id", id, record);
+	bool InventoryDB::CleanupConfiguration(DbTransaction &tx, const std::string &configId,
+										   const std::string &inventoryId) {
+		if (configId.empty()) {
+			return true;
+		}
+		auto &db = StorageService()->ConfigurationDB();
+		ProvObjects::DeviceConfiguration config;
+		if (!db.GetRecordForMutation(tx, configId, config)) {
+			return !tx.HasFailed();
+		}
+		if (config.subscriberOnly) {
+			return db.DeleteRecord(tx, "id", configId);
+		}
+		const auto reference = Prefix() + ":" + inventoryId;
+		const auto it = std::find(config.inUse.begin(), config.inUse.end(), reference);
+		if (inventoryId.empty() || it == config.inUse.end()) {
+			return true;
+		}
+		config.inUse.erase(it);
+		return db.UpdateRecord(tx, "id", configId, config);
 	}
 
 	std::optional<std::string> InventoryDB::ResolveLifecycleEntity(
@@ -383,28 +396,33 @@ namespace OpenWifi {
 						NewDevice.venue = MatchedVenue;
 						NewDevice.entity = MatchedEntity;
 
-						const auto lifecycleEntity = ResolveLifecycleEntity(NewDevice, &tx);
-						if (!lifecycleEntity || !CreateRecord(tx, NewDevice)) {
+						ProvObjects::InventoryTag saved;
+						if (!CreateRecord(tx, NewDevice) ||
+							!GetRecord(tx, "id", NewDevice.info.id, saved)) {
+							return false;
+						}
+						const auto lifecycleEntity = ResolveLifecycleEntity(saved, &tx);
+						if (!lifecycleEntity) {
 							return false;
 						}
 
-						if (!NewDevice.entity.empty()) {
+						if (!saved.entity.empty()) {
 							if (!AddDeviceToParent<EntityDB, ProvObjects::Entity>(
-									tx, Type_, StorageService()->EntityDB(), NewDevice.entity, NewDevice.info.id, Logger())) {
+									tx, Type_, StorageService()->EntityDB(), saved.entity, saved.info.id, Logger())) {
 								return false;
 							}
-						} else if (!NewDevice.venue.empty()) {
+						} else if (!saved.venue.empty()) {
 							if (!AddDeviceToParent<VenueDB, ProvObjects::Venue>(
-									tx, Type_, StorageService()->VenueDB(), NewDevice.venue, NewDevice.info.id, Logger())) {
+									tx, Type_, StorageService()->VenueDB(), saved.venue, saved.info.id, Logger())) {
 								return false;
 							}
 						}
 
-						tx.AfterCommit([Device = NewDevice, entityId = *lifecycleEntity]() {
+						tx.AfterCommit([Device = saved, entityId = *lifecycleEntity]() {
 							PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, Device, entityId);
 						});
 						CreatedNew = true;
-						CommittedDevice = std::move(NewDevice);
+						CommittedDevice = std::move(saved);
 						return true;
 					}
 

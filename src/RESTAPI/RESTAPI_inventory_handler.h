@@ -29,6 +29,7 @@ namespace OpenWifi {
 
 	  private:
 		InventoryDB &DB_ = StorageService()->InventoryDB();
+		bool InventoryScopeMatches(const ProvObjects::InventoryTag &record) const;
 		void DoGet() final;
 		void DoPost() final;
 		void DoPut() final;

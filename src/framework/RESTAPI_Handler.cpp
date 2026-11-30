@@ -358,6 +358,7 @@ namespace OpenWifi {
 				if (StorageService()->InventoryDB().GetRecord("id", Id, T) ||
 					StorageService()->InventoryDB().GetRecord(RESTAPI::Protocol::SERIALNUMBER, Id,
 															  T)) {
+					InventoryAuthorizationSnapshot_ = T;
 					TargetEntity = T.entity;
 					TargetVenue = T.venue;
 					if (TargetEntity.empty() && !TargetVenue.empty()) {

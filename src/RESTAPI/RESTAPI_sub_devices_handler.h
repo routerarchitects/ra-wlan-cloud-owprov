@@ -41,8 +41,7 @@ namespace OpenWifi {
 								 SubscriberDeviceDB::RecordName &updateObject,
 								 const Poco::JSON::Object::Ptr &rawObject,
 								 bool &hasUpdatedConfiguration);
-		void CleanupSubscriberConfigurationRecord(const std::string &deviceConfiguration,
-													  const std::string &inventoryId);
+		void CleanupSubscriberConfigurationRecord(const std::string &deviceConfiguration);
 		bool ValidateDeviceGroupForUpdate(SubscriberDeviceDB::RecordName &existingObject,
 										  const SubscriberDeviceDB::RecordName &updateObject);
 		bool ValidateDeviceGroup(SubscriberDeviceDB::RecordName &newObject);
@@ -50,9 +49,6 @@ namespace OpenWifi {
 							 SubscriberDeviceDB::RecordName &existingObject,
 							 const Poco::JSON::Object::Ptr &rawObject);
 		bool CreateInventoryRecord(const SubscriberDeviceDB::RecordName &newObject);
-		void CleanupInventoryAssociations(const ProvObjects::InventoryTag &inventoryRecord);
-		void
-		DeleteInventoryForSubscriberDevice(const ProvObjects::SubscriberDevice &existingObject);
 		bool CreateSubscriberDeviceRecord(const SubscriberDeviceDB::RecordName &newObject);
 		void ReturnSubscriberDeviceObject(const ProvObjects::SubscriberDevice &device);
 

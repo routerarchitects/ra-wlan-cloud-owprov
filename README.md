@@ -133,4 +133,7 @@ Depending on your deployment, ensure that firewalls allow traffic on the followi
 | **16105** | Application Load Balancer (ALB) health check endpoint | yes|
 
 ## Kafka topics
+
+See the [device lifecycle event contract](DEVICE_LIFECYCLE.md) for the `device_lifecycle` topic.
+
 To read more about Kafka integration across microservices, follow the [wlan-cloud-ucentralgw Kafka Documentation](https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/main/KAFKA.md).

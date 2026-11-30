@@ -543,6 +543,17 @@ namespace OpenWifi {
 	}
 
 	template <typename db_type, typename ObjectDB>
+	bool MoveUsage(DbTransaction &tx, db_type &db, ObjectDB &objectDB, const std::string &from,
+				   const std::string &to, const std::string &id) {
+		if (from == to) {
+			return true;
+		}
+		const auto reference = objectDB.Prefix() + ":" + id;
+		return db.ManipulateVectorMember(tx, &db_type::RecordName::inUse, from, reference, false) &&
+			   db.ManipulateVectorMember(tx, &db_type::RecordName::inUse, to, reference, true);
+	}
+
+	template <typename db_type, typename ObjectDB>
 	void MoveUsage(db_type &DB_InUse, ObjectDB &DB, const Types::UUIDvec_t &From,
 				   const Types::UUIDvec_t &To, const std::string &Id) {
 		if (From != To) {
@@ -609,12 +620,17 @@ namespace OpenWifi {
 
 	template <typename Member, typename Rec, typename db_type>
 	bool CreateMove(const Poco::JSON::Object::Ptr &RawObj, const char *fieldname, Member T,
-					Rec &Existing, std::string &From, std::string &To, db_type &TheDB) {
+					Rec &Existing, std::string &From, std::string &To, db_type &TheDB,
+					DbTransaction *tx = nullptr) {
 		if (RawObj->has(fieldname)) {
 			From = Existing.*T;
 			To = RawObj->get(fieldname).toString();
-			if (!To.empty() && !TheDB.Exists("id", To))
-				return false;
+			if (!To.empty()) {
+				typename db_type::RecordName Destination;
+				if (!(tx ? TheDB.GetRecord(*tx, "id", To, Destination) : TheDB.Exists("id", To))) {
+					return false;
+				}
+			}
 			Existing.*T = To;
 		}
 		return true;
@@ -676,7 +692,8 @@ namespace OpenWifi {
 	template <typename Type>
 	std::map<std::string, std::string> CreateObjects(Type &NewObject, RESTAPIHandler &R,
 													 const Poco::JSON::Object::Ptr &RawObject,
-													 std::vector<std::string> &Errors) {
+													 std::vector<std::string> &Errors,
+													 DbTransaction *tx = nullptr) {
 		std::map<std::string, std::string> Result;
 
 		// Reject createObjects passed as a URL query parameter
@@ -836,7 +853,8 @@ namespace OpenWifi {
 								break;
 							}
 							ProvObjects::CreateObjectInfo(R.UserInfo_.userinfo, DC.info);
-							if (StorageService()->ConfigurationDB().CreateRecord(DC)) {
+							auto &configurations = StorageService()->ConfigurationDB();
+							if (tx ? configurations.CreateRecord(*tx, DC) : configurations.CreateRecord(DC)) {
 								NewObject.deviceConfiguration = DC.info.id;
 								Result["configuration"] = DC.info.id;
 							} else {

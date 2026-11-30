@@ -36,8 +36,11 @@ namespace OpenWifi {
 		bool EvaluateDeviceIDRules(const std::string &id, ProvObjects::DeviceRules &Rules);
 		bool EvaluateDeviceSerialNumberRules(const std::string &serialNumber,
 											 ProvObjects::DeviceRules &Rules);
-		bool GetRecordForMutation(DbTransaction &tx, const std::string &id,
-								  ProvObjects::InventoryTag &record);
+		bool MovePlacement(DbTransaction &tx, const ProvObjects::InventoryTag &before,
+						   const ProvObjects::InventoryTag &after);
+		bool CleanupAssociations(DbTransaction &tx, const ProvObjects::InventoryTag &record);
+		bool CleanupConfiguration(DbTransaction &tx, const std::string &configId,
+								  const std::string &inventoryId);
 		std::optional<std::string> ResolveLifecycleEntity(const ProvObjects::InventoryTag &record,
 													 DbTransaction *tx = nullptr);
 		[[nodiscard]] bool IsMySQL() const { return Type_ == OpenWifi::DBType::mysql; }
