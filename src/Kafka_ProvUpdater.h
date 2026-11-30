@@ -80,11 +80,18 @@ namespace OpenWifi {
 
 	inline bool PublishDeviceLifecycleEvent(DeviceLifecycleEvent event,
 											const ProvObjects::InventoryTag &tag,
+											const std::string &entityId,
 											const std::string &previousVenueId = "") {
 		const std::string CanonicalSerial = Poco::toLower(Poco::trim(tag.serialNumber));
 		if (CanonicalSerial.empty()) {
 			poco_warning(KafkaManager()->Logger(),
 						 "Cannot publish Kafka device lifecycle event: missing serial number");
+			return false;
+		}
+		if (!tag.venue.empty() && entityId.empty()) {
+			poco_warning(KafkaManager()->Logger(),
+						 fmt::format("Cannot publish device lifecycle event for venue '{}': missing entity ID",
+									 tag.venue));
 			return false;
 		}
 
@@ -95,7 +102,7 @@ namespace OpenWifi {
 		Payload.set("timestamp", Utils::Now());
 		Payload.set("venueId", tag.venue);
 		Payload.set("deviceType", tag.deviceType);
-		Payload.set("entityId", tag.entity);
+		Payload.set("entityId", entityId);
 		Payload.set("subscriberId", tag.subscriber);
 		if (event == DeviceLifecycleEvent::device_venue_updated) {
 			Payload.set("previousVenueId", previousVenueId);

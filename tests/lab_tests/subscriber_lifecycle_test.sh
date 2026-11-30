@@ -33,7 +33,7 @@ fixture_number=0
 fault_function=""
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
-declare -a fixture_serials=() fixture_users=() fixture_venues=()
+declare -a fixture_serials=() fixture_users=() fixture_venues=() fixture_entities=()
 
 sql() {
     docker exec -i "$postgres" psql -XqAt -v ON_ERROR_STOP=1 \
@@ -74,6 +74,9 @@ cleanup() {
     done
     for value in "${fixture_venues[@]}"; do
         sql "DELETE FROM venues WHERE id='$value';" || cleanup_failed=1
+    done
+    for value in "${fixture_entities[@]}"; do
+        sql "DELETE FROM entities WHERE id='$value';" || cleanup_failed=1
     done
     for value in "${fixture_users[@]}"; do
         curl -kfsS --max-time 10 -X DELETE -H "Authorization: Bearer $token" \
@@ -119,7 +122,7 @@ read_window() {
 }
 
 assert_events() {
-    local event=$1 saved=${2:-'{}'} previous=${3:-} deadline=$((SECONDS + 20))
+    local event=$1 saved=${2:-'{}'} previous=${3:-} venue_entity=${4:-} deadline=$((SECONDS + 20))
     # The producer queues messages asynchronously. Wait for a positive event and
     # give the producer a second window to reveal duplicates or unexpected messages.
     if [[ $event != none ]]; then
@@ -145,11 +148,13 @@ assert_events() {
         return
     fi
     jq -e --arg key "$serial" --arg event "$event" --arg previous "$previous" \
-        --argjson saved "$saved" '
+        --arg venueEntity "$venue_entity" --argjson saved "$saved" '
           length == 1 and (.[0] | .key == $key and (.payload |
             .serialNumber == $key and .event == $event and
             .id == $saved.id and .venueId == $saved.venue and
-            .entityId == $saved.entity and .subscriberId == $saved.subscriber and
+            (if $saved.venue == "" then .entityId == $saved.entity
+             else $venueEntity != "" and .entityId == $venueEntity end) and
+            .subscriberId == $saved.subscriber and
             .deviceType == $saved.deviceType and
             (.timestamp | type == "number" and . > 0) and
             if $event == "device_added" then
@@ -163,14 +168,18 @@ assert_events() {
         fail "Expected one $event matching saved inventory for $serial: $(cat "$work/matching")"
 }
 
-new_fixture() {
+next_serial() {
     (( fixture_number += 1 ))
     printf -v serial '%s%02x' "$serial_prefix" "$fixture_number"
-    subscriber=$(cat /proc/sys/kernel/random/uuid)
-    subscriber_device=""
     [[ $(rows inventory) == 0 && $(rows sub_devices4) == 0 ]] ||
         fail "Fixture serial $serial is already in use"
     fixture_serials+=("$serial")
+}
+
+new_fixture() {
+    next_serial
+    subscriber=$(cat /proc/sys/kernel/random/uuid)
+    subscriber_device=""
 
     local body
     body=$(jq -cn --arg id "$subscriber" \
@@ -221,7 +230,7 @@ create_device() {
     saved=$(saved_inventory)
     [[ $(jq -er .id <<< "$saved") != "$subscriber_device" ]] ||
         fail "Expected separate subscriber-device and inventory IDs"
-    assert_events device_added "$saved"
+    assert_events device_added "$saved" '' "${1:-}"
 }
 
 delete_device() {
@@ -229,11 +238,26 @@ delete_device() {
     http DELETE "$api/subscriberDevice/$subscriber_device" "$1"
 }
 
+make_entity() {
+    local id=$1
+    sql "INSERT INTO entities (id,name,description,notes,created,modified,parent,children,venues,devices)
+         VALUES ('$id','$id','','[]',1,1,'0000-0000-0000','[]','[]','[]');"
+    fixture_entities+=("$id")
+}
+
 make_venue() {
-    local id=$1 owner=$2
-    sql "INSERT INTO venues (id,name,description,notes,created,modified,boards,subscriber)
-         VALUES ('$id','$id','','[]',1,1,'[]','$owner');"
+    local id=$1 owner=$2 entity=$3 parent=${4:-}
+    sql "INSERT INTO venues (id,name,description,notes,created,modified,boards,subscriber,entity,parent)
+         VALUES ('$id','$id','','[]',1,1,'[]','$owner','$entity','$parent');"
     fixture_venues+=("$id")
+}
+
+reject_venue_change() {
+    local id=$1 field=$2 target=$3 body
+    body=$(jq -cn --arg field "$field" --arg target "$target" '{($field): $target}')
+    http PUT "$api/venue/$id" 400 "$body"
+    jq -e '.ErrorDescription | contains("Venue entity and parent references are immutable")' \
+        "$work/body" >/dev/null || fail "Expected the immutability guard for $field"
 }
 
 install_fault() {
@@ -269,11 +293,28 @@ trap cleanup EXIT
 sql "INSERT INTO operators2 (id,name,description,notes,created,modified,registrationid)
      VALUES ('$operator','$operator','','[]',1,1,'$operator');"
 
-new_fixture
+entity_a="$operator-entity-a"
+entity_b="$operator-entity-b"
 venue_a="$operator-a"
 venue_b="$operator-b"
-make_venue "$venue_a" ''
-make_venue "$venue_b" ''
+venue_parent="$operator-parent"
+make_entity "$entity_a"
+make_entity "$entity_b"
+make_venue "$venue_a" '' "$entity_a"
+make_venue "$venue_parent" '' "$entity_b"
+make_venue "$venue_b" '' '' "$venue_parent"
+
+reject_venue_change "$venue_a" entity "$entity_b"
+reject_venue_change "$venue_b" parent "$venue_a"
+reject_venue_change "$venue_b" venue "$venue_a"
+[[ $(sql "SELECT entity FROM venues WHERE id='$venue_a';") == "$entity_a" ]] ||
+    fail 'Venue entity changed after a rejected update'
+[[ $(sql "SELECT parent FROM venues WHERE id='$venue_b';") == "$venue_parent" ]] ||
+    fail 'Venue parent changed after a rejected update'
+http PUT "$api/venue/$venue_a" 200 "{\"entity\":\"$entity_a\",\"description\":\"lifecycle lab\"}"
+echo 'PASS venue owner and parent changes rejected, same owner update accepted'
+
+new_fixture
 create_device
 saved=$(saved_inventory)
 expect_venue "$saved" ''
@@ -288,16 +329,16 @@ sql "UPDATE venues SET subscriber='$subscriber' WHERE id='$venue_a';"
 device_request PUT "$subscriber_device" 200 fr
 saved=$(saved_inventory)
 expect_venue "$saved" "$venue_a"
-assert_events device_venue_updated "$saved" ''
-echo 'PASS PUT venue assignment 200, one device_venue_updated'
+assert_events device_venue_updated "$saved" '' "$entity_a"
+echo 'PASS PUT venue assignment 200, one device_venue_updated with the top-level owning entity'
 
 sql "UPDATE venues SET subscriber='' WHERE id='$venue_a';
      UPDATE venues SET subscriber='$subscriber' WHERE id='$venue_b';"
 device_request PUT "$subscriber_device" 200 de
 saved=$(saved_inventory)
 expect_venue "$saved" "$venue_b"
-assert_events device_venue_updated "$saved" "$venue_a"
-echo 'PASS PUT venue transfer 200, one device_venue_updated'
+assert_events device_venue_updated "$saved" "$venue_a" "$entity_b"
+echo 'PASS PUT venue transfer 200, one device_venue_updated with the nested venue owning entity'
 
 device_request PUT "$subscriber_device" 200 it
 expect_venue "$(saved_inventory)" "$venue_b"
@@ -317,8 +358,8 @@ echo 'PASS PUT unresolved venue 200, saved venue preserved, no event'
 
 delete_device 200
 expect_rows 0 0
-assert_events device_deleted "$saved"
-echo 'PASS DELETE 200, both rows removed, one device_deleted'
+assert_events device_deleted "$saved" '' "$entity_b"
+echo 'PASS DELETE 200, both rows removed, one device_deleted with the last owning entity'
 delete_device 404
 expect_rows 0 0
 assert_events none
@@ -339,9 +380,9 @@ for mode in zero_row deferred; do
     new_fixture
     from="$operator-$mode-from"
     to="$operator-$mode-to"
-    make_venue "$from" "$subscriber"
-    make_venue "$to" ''
-    create_device
+    make_venue "$from" "$subscriber" "$entity_a"
+    make_venue "$to" '' "$entity_b"
+    create_device "$entity_a"
     saved=$(saved_inventory)
     expect_venue "$saved" "$from"
     sql "UPDATE venues SET subscriber='' WHERE id='$from';
@@ -359,7 +400,7 @@ for mode in zero_row deferred; do
     device_request PUT "$subscriber_device" 200 de
     saved=$(saved_inventory)
     expect_venue "$saved" "$to"
-    assert_events device_venue_updated "$saved" "$from"
+    assert_events device_venue_updated "$saved" "$from" "$entity_b"
     echo "PASS PUT $mode retry 200, one device_venue_updated with original venue"
 
     new_fixture
@@ -378,3 +419,28 @@ for mode in zero_row deferred; do
     echo "PASS repeated DELETE after $mode 404, original inventory retained, no event"
     remove_fault
 done
+
+next_serial
+offsets "$work/before"
+http POST "$api/inventory/$serial" 200 \
+    "{\"name\":\"lifecycle lab\",\"serialNumber\":\"$serial\",\"entity\":\"$entity_a\",\"deviceType\":\"$device_type\",\"devClass\":\"entity\"}"
+expect_rows 1 0
+saved=$(saved_inventory)
+expect_venue "$saved" ''
+[[ $(jq -er .entity <<< "$saved") == "$entity_a" ]] || fail 'Direct inventory entity did not persist'
+assert_events device_added "$saved"
+echo 'PASS direct entity inventory creation reports entityId with an empty venueId'
+
+new_fixture
+make_venue "$operator-orphan" "$subscriber" '' "$operator-missing-parent"
+device_request POST 0 500 en
+expect_rows 0 0
+assert_events none
+echo 'PASS unresolved venue ownership rejected without saving inventory or publishing'
+
+new_fixture
+make_venue "$operator-conflict" "$subscriber" "$entity_a" "$venue_parent"
+device_request POST 0 500 en
+expect_rows 0 0
+assert_events none
+echo 'PASS conflicting venue ownership rejected without saving inventory or publishing'

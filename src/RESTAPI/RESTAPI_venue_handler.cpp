@@ -515,6 +515,14 @@ namespace OpenWifi {
 			return;
 		}
 
+		std::string legacyParent;
+		if ((RawObject->has("entity") && NewObject.entity != Existing.entity) ||
+			(RawObject->has("parent") && NewObject.parent != Existing.parent) ||
+			(AssignIfPresent(RawObject, "venue", legacyParent) && legacyParent != Existing.parent)) {
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters,
+							  "Venue entity and parent references are immutable.");
+		}
+
 		if (!UpdateObjectInfo(RawObject, UserInfo_.userinfo, Existing.info)) {
 			return BadRequest(RESTAPI::Errors::NameMustBeSet);
 		}
@@ -527,27 +535,6 @@ namespace OpenWifi {
 				return BadRequest(RESTAPI::Errors::InvalidIPRanges);
 			}
 			Existing.sourceIP = NewObject.sourceIP;
-		}
-
-		bool TargetScopeChanged = false;
-		std::string MoveFromEntity, MoveToEntity;
-		if (AssignIfPresent(RawObject, "entity", MoveToEntity)) {
-			if (MoveToEntity.empty() || !StorageService()->EntityDB().Exists("id", MoveToEntity)) {
-				return BadRequest(RESTAPI::Errors::EntityMustExist);
-			}
-			MoveFromEntity = Existing.entity;
-			TargetScopeChanged = MoveFromEntity != MoveToEntity;
-			Existing.entity = MoveToEntity;
-		}
-
-		std::string MoveToVenue, MoveFromVenue;
-		if (AssignIfPresent(RawObject, "venue", MoveToVenue)) {
-			if (MoveToVenue.empty() || !StorageService()->VenueDB().Exists("id", MoveToVenue)) {
-				return BadRequest(RESTAPI::Errors::VenueMustExist);
-			}
-			MoveFromVenue = Existing.parent;
-			TargetScopeChanged = TargetScopeChanged || MoveFromVenue != MoveToVenue;
-			Existing.parent = MoveToVenue;
 		}
 
 		bool LocationChanged = false;
@@ -575,17 +562,16 @@ namespace OpenWifi {
 			Existing.contacts = MoveToContacts;
 		}
 
-		if ((LocationChanged || TargetScopeChanged) && !Existing.location.empty() &&
+		if (LocationChanged && !Existing.location.empty() &&
 			!CanAssociateLocation(Existing.location, Existing, Existing.info.id)) {
 			return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 		}
 
-		if (ContactsChanged || TargetScopeChanged) {
+		if (ContactsChanged) {
 			for (const auto &ContactId : Existing.contacts) {
 				const bool NewlyAssociated =
-					TargetScopeChanged ||
 					std::find(MoveFromContacts.begin(), MoveFromContacts.end(), ContactId) ==
-						MoveFromContacts.end();
+					MoveFromContacts.end();
 				if (NewlyAssociated && !CanAssociateContact(ContactId, Existing)) {
 					return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 				}
@@ -651,10 +637,6 @@ namespace OpenWifi {
 					  Existing.info.id);
 			MoveUsage(StorageService()->PolicyDB(), DB_, MoveFromPolicy, MoveToPolicy,
 					  Existing.info.id);
-			ManageMembership(StorageService()->EntityDB(), &ProvObjects::Entity::venues,
-							 MoveFromEntity, MoveToEntity, Existing.info.id);
-			ManageMembership(StorageService()->VenueDB(), &ProvObjects::Venue::children,
-							 MoveFromVenue, MoveToVenue, Existing.info.id);
 			MoveUsage(StorageService()->ConfigurationDB(), DB_, MoveFromConfigurations,
 					  MoveToConfigurations, Existing.info.id);
 

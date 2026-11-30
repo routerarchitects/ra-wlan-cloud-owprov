@@ -566,7 +566,7 @@ namespace OpenWifi {
 			std::string fromVenue;
 			try {
 				auto tx = StorageService()->BeginTransaction();
-				if (!inventoryDB.GetRecordForSubscriberMutation(tx, inventoryId, inventoryRecord)) {
+				if (!inventoryDB.GetRecordForMutation(tx, inventoryId, inventoryRecord)) {
 					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
 						"failed to load existing inventory id=[{}] for serial=[{}].", inventoryId,
 						newObject.serialNumber));
@@ -614,7 +614,7 @@ namespace OpenWifi {
 						newObject.serialNumber));
 					return false;
 				}
-				if (!unchanged && !inventoryDB.GetRecordForSubscriberMutation(
+				if (!unchanged && !inventoryDB.GetRecordForMutation(
 						tx, inventoryRecord.info.id, persistedRecord)) {
 					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
 						"failed to reload existing inventory id=[{}] for serial=[{}].", inventoryId,
@@ -625,9 +625,13 @@ namespace OpenWifi {
 					persistedRecord = inventoryRecord;
 				}
 				if (fromVenue != persistedRecord.venue) {
-					tx.AfterCommit([persistedRecord, fromVenue]() {
+					const auto entityId = inventoryDB.ResolveLifecycleEntity(persistedRecord, &tx);
+					if (!entityId) {
+						return false;
+					}
+					tx.AfterCommit([persistedRecord, fromVenue, entityId = *entityId]() {
 						PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated,
-															persistedRecord, fromVenue);
+															persistedRecord, entityId, fromVenue);
 					});
 				}
 				if (!tx.Commit()) {
@@ -679,13 +683,17 @@ namespace OpenWifi {
 		try {
 			auto tx = StorageService()->BeginTransaction();
 			if (!inventoryDB.CreateRecord(tx, inventoryRecord) ||
-				!inventoryDB.GetRecordForSubscriberMutation(tx, inventoryRecord.info.id, persistedRecord)) {
+				!inventoryDB.GetRecordForMutation(tx, inventoryRecord.info.id, persistedRecord)) {
 				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to create or reload "
 					"inventory record for serial [{}].", newObject.serialNumber));
 				return false;
 			}
-			tx.AfterCommit([persistedRecord]() {
-				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, persistedRecord);
+			const auto entityId = inventoryDB.ResolveLifecycleEntity(persistedRecord, &tx);
+			if (!entityId) {
+				return false;
+			}
+			tx.AfterCommit([persistedRecord, entityId = *entityId]() {
+				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, persistedRecord, entityId);
 			});
 			if (!tx.Commit()) {
 				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to commit "
@@ -741,10 +749,16 @@ namespace OpenWifi {
 
 	void RESTAPI_sub_devices_handler::DeleteInventoryForSubscriberDevice(
 		const ProvObjects::SubscriberDevice &existingObject) {
+		auto &inventoryDB = StorageService()->InventoryDB();
 		ProvObjects::InventoryTag inventoryRecord;
-		if (!StorageService()->InventoryDB().GetRecord("serialNumber", existingObject.serialNumber,
+		if (!inventoryDB.GetRecord("serialNumber", existingObject.serialNumber,
 													   inventoryRecord)) {
 			CleanupSubscriberConfigurationRecord(existingObject.deviceConfiguration, "");
+			return;
+		}
+
+		auto entityId = inventoryDB.ResolveLifecycleEntity(inventoryRecord);
+		if (!entityId) {
 			return;
 		}
 
@@ -763,16 +777,23 @@ namespace OpenWifi {
 		try {
 			auto tx = StorageService()->BeginTransaction();
 			ProvObjects::InventoryTag deletedRecord;
-			if (!StorageService()->InventoryDB().GetRecordForSubscriberMutation(
-					tx, inventoryRecord.info.id, deletedRecord) ||
-				!StorageService()->InventoryDB().DeleteRecord(tx, "id", deletedRecord.info.id)) {
+			if (!inventoryDB.GetRecordForMutation(tx, inventoryRecord.info.id, deletedRecord)) {
+				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to reload "
+					"inventory [{}] for serial [{}].", inventoryRecord.info.id,
+					existingObject.serialNumber));
+				return;
+			}
+			if (deletedRecord.venue != inventoryRecord.venue || deletedRecord.entity != inventoryRecord.entity) {
+				entityId = inventoryDB.ResolveLifecycleEntity(deletedRecord, &tx);
+			}
+			if (!entityId || !inventoryDB.DeleteRecord(tx, "id", deletedRecord.info.id)) {
 				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to delete "
 					"inventory [{}] for serial [{}].", inventoryRecord.info.id,
 					existingObject.serialNumber));
 				return;
 			}
-			tx.AfterCommit([deletedRecord]() {
-				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, deletedRecord);
+			tx.AfterCommit([deletedRecord, entityId = *entityId]() {
+				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, deletedRecord, entityId);
 			});
 			if (!tx.Commit()) {
 				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to commit "

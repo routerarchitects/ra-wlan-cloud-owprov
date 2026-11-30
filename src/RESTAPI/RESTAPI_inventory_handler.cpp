@@ -154,6 +154,11 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::SubscriberDeviceDeleteRequiresSubscriberApi);
 		}
 
+		auto entityId = DB_.ResolveLifecycleEntity(Existing);
+		if (!entityId) {
+			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+		}
+
 		MoveUsage(StorageService()->PolicyDB(), DB_, Existing.managementPolicy, "",
 				  Existing.info.id);
 		RemoveMembership(StorageService()->VenueDB(), &ProvObjects::Venue::configurations,
@@ -186,9 +191,16 @@ namespace OpenWifi {
 						 Existing.entity, "", Existing.info.id);
 		ManageMembership(StorageService()->VenueDB(), &ProvObjects::Venue::devices, Existing.venue,
 						 "", Existing.info.id);
+		ProvObjects::InventoryTag deletedRecord;
 		try {
 			auto tx = StorageService()->BeginTransaction();
-			if (!DB_.DeleteRecord(tx, "id", Existing.info.id) || !tx.Commit()) {
+			if (!DB_.GetRecordForMutation(tx, Existing.info.id, deletedRecord)) {
+				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+			}
+			if (deletedRecord.venue != Existing.venue || deletedRecord.entity != Existing.entity) {
+				entityId = DB_.ResolveLifecycleEntity(deletedRecord, &tx);
+			}
+			if (!entityId || !DB_.DeleteRecord(tx, "id", deletedRecord.info.id) || !tx.Commit()) {
 				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 			}
 		} catch (const Poco::Exception &E) {
@@ -196,7 +208,7 @@ namespace OpenWifi {
 			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		}
 		SerialNumberCache()->DeleteSerialNumber(SerialNumber);
-		PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, Existing);
+		PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, deletedRecord, *entityId);
 		return OK();
 	}
 
@@ -312,6 +324,12 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::UnknownManagementPolicyUUID);
 		}
 
+		const auto entityId = DB_.ResolveLifecycleEntity(NewObject);
+		if (!entityId) {
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters,
+						  "Venue must have a valid owning entity.");
+		}
+
 		std::vector<std::string> Errors;
 		auto ObjectsCreated = CreateObjects(NewObject, *this, ParsedBody_, Errors);
 		if (!Errors.empty()) {
@@ -324,7 +342,7 @@ namespace OpenWifi {
 		}
 
 		if (DB_.CreateRecord(NewObject)) {
-			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, NewObject);
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, NewObject, *entityId);
 			SDK::GW::Device::SetOwnerShip(this, SerialNumber, NewObject.entity, NewObject.venue,
 										  NewObject.subscriber);
 			SerialNumberCache()->AddSerialNumber(SerialNumber, NewObject.deviceType);
@@ -585,10 +603,22 @@ namespace OpenWifi {
 
 		const bool venueChanged = Existing.venue != previous_venue;
 		bool updated;
+		ProvObjects::InventoryTag persistedRecord;
+		std::optional<std::string> entityId;
 		if (venueChanged) {
 			try {
 				auto tx = StorageService()->BeginTransaction();
-				updated = DB_.UpdateRecord(tx, "id", Existing.info.id, Existing) && tx.Commit();
+				if (!DB_.UpdateRecord(tx, "id", Existing.info.id, Existing) ||
+					!DB_.GetRecord(tx, "id", Existing.info.id, persistedRecord)) {
+					return InternalError(RESTAPI::Errors::RecordNotUpdated);
+				}
+				if (persistedRecord.venue != previous_venue) {
+					entityId = DB_.ResolveLifecycleEntity(persistedRecord, &tx);
+					if (!entityId) {
+						return InternalError(RESTAPI::Errors::RecordNotUpdated);
+					}
+				}
+				updated = tx.Commit();
 			} catch (const Poco::Exception &E) {
 				Logger_.log(E);
 				return InternalError(RESTAPI::Errors::RecordNotUpdated);
@@ -597,9 +627,9 @@ namespace OpenWifi {
 			updated = DB_.UpdateRecord("id", Existing.info.id, Existing);
 		}
 		if (updated) {
-			if (venueChanged) {
-				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated, Existing,
-												previous_venue);
+			if (entityId) {
+				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated, persistedRecord,
+												*entityId, previous_venue);
 			}
 			MoveUsage(StorageService()->PolicyDB(), DB_, FromPolicy, ToPolicy, Existing.info.id);
 			MoveUsage(StorageService()->LocationDB(), DB_, FromLocation, ToLocation,

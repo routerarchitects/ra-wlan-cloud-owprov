@@ -8,6 +8,7 @@
 
 #include "storage_inventory.h"
 #include <algorithm>
+#include <set>
 #include "Kafka_ProvUpdater.h"
 #include "RESTObjects/RESTAPI_SecurityObjects.h"
 #include "SerialNumberCache.h"
@@ -178,8 +179,8 @@ namespace OpenWifi {
 	InventoryDB::InventoryDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L)
 		: DB(T, "inventory", InventoryDB_Fields, InventoryDB_Indexes, P, L, "inv") {}
 
-	bool InventoryDB::GetRecordForSubscriberMutation(DbTransaction &tx, const std::string &id,
-													 ProvObjects::InventoryTag &record) {
+	bool InventoryDB::GetRecordForMutation(DbTransaction &tx, const std::string &id,
+												   ProvObjects::InventoryTag &record) {
 		if (Type_ == OpenWifi::DBType::pgsql) {
 			return GetRecordForUpdate(tx, "id", id, record);
 		}
@@ -199,17 +200,62 @@ namespace OpenWifi {
 				tx.MarkFailed(e);
 				return false;
 			} catch (const std::exception &e) {
-				Logger().error("Subscriber inventory lock failed: " + std::string(e.what()));
+				Logger().error("Inventory mutation lock failed: " + std::string(e.what()));
 				tx.MarkFailed("", e.what());
 				return false;
 			} catch (...) {
-				Logger().error("Subscriber inventory lock failed: unknown exception");
+				Logger().error("Inventory mutation lock failed: unknown exception");
 				tx.MarkFailed();
 				return false;
 			}
 		}
 
 		return GetRecord(tx, "id", id, record);
+	}
+
+	std::optional<std::string> InventoryDB::ResolveLifecycleEntity(
+		const ProvObjects::InventoryTag &record, DbTransaction *tx) {
+		if (record.venue.empty()) {
+			return record.entity;
+		}
+
+		auto &venues = StorageService()->VenueDB();
+		auto &entities = StorageService()->EntityDB();
+		std::set<std::string> visited;
+		auto venueId = record.venue;
+		std::string inheritedEntity;
+		while (visited.insert(venueId).second) {
+			ProvObjects::Venue venue;
+			const auto found = tx ? venues.GetRecord(*tx, "id", venueId, venue)
+								  : venues.GetRecord("id", venueId, venue);
+			if (!found) {
+				break;
+			}
+			// Child venues can carry a copied entity value. Reject a legacy hierarchy
+			// with conflicting owners rather than publishing ambiguous ownership.
+			if (!venue.entity.empty()) {
+				if (!inheritedEntity.empty() && inheritedEntity != venue.entity) {
+					break;
+				}
+				inheritedEntity = venue.entity;
+			}
+			if (!venue.parent.empty()) {
+				venueId = venue.parent;
+				continue;
+			}
+			if (!venue.entity.empty() && !EntityDB::IsRoot(venue.entity)) {
+				ProvObjects::Entity entity;
+				if (tx ? entities.GetRecord(*tx, "id", venue.entity, entity)
+					   : entities.Exists("id", venue.entity)) {
+					return venue.entity;
+				}
+			}
+			break;
+		}
+
+		Logger().error(fmt::format("Cannot resolve owning entity for inventory '{}' in venue '{}'.",
+								   record.info.id, record.venue));
+		return std::nullopt;
 	}
 
 	bool InventoryDB::CreateFromConnection(const std::string &SerialNumberRaw,
@@ -337,7 +383,8 @@ namespace OpenWifi {
 						NewDevice.venue = MatchedVenue;
 						NewDevice.entity = MatchedEntity;
 
-						if (!CreateRecord(tx, NewDevice)) {
+						const auto lifecycleEntity = ResolveLifecycleEntity(NewDevice, &tx);
+						if (!lifecycleEntity || !CreateRecord(tx, NewDevice)) {
 							return false;
 						}
 
@@ -353,8 +400,8 @@ namespace OpenWifi {
 							}
 						}
 
-						tx.AfterCommit([Device = NewDevice]() {
-							PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, Device);
+						tx.AfterCommit([Device = NewDevice, entityId = *lifecycleEntity]() {
+							PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, Device, entityId);
 						});
 						CreatedNew = true;
 						CommittedDevice = std::move(NewDevice);

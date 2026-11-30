@@ -64,6 +64,7 @@ namespace OpenWifi {
 using namespace OpenWifi;
 
 namespace {
+	constexpr char VenueEntityId[] = "entity-1";
 
 	void Check(bool condition, const char *message) {
 		if (!condition) {
@@ -97,28 +98,29 @@ namespace {
 		tag.venue = "venue-1";
 		tag.deviceType = "test-device";
 		tag.platform = "switch";
-		tag.entity = "entity-1";
 		tag.subscriber = "subscriber-1";
 		return tag;
 	}
 
-	void CheckInventoryFields(const Poco::JSON::Object &payload, const ProvObjects::InventoryTag &tag) {
+	void CheckInventoryFields(const Poco::JSON::Object &payload, const ProvObjects::InventoryTag &tag,
+							  const std::string &entityId) {
 		Check(payload.getValue<std::string>("serialNumber") == "a0b1c2d3e4f5",
 			  "payload must contain the lowercase serial number");
 		Check(payload.getValue<std::string>("id") == tag.info.id, "payload must contain the inventory ID");
 		Check(payload.getValue<std::uint64_t>("timestamp") > 0, "payload must contain a timestamp");
 		Check(payload.getValue<std::string>("venueId") == tag.venue, "payload must contain the current venue");
 		Check(payload.getValue<std::string>("deviceType") == tag.deviceType, "payload must contain the device type");
-		Check(payload.getValue<std::string>("entityId") == tag.entity, "payload must contain the entity ID");
+		Check(payload.getValue<std::string>("entityId") == entityId, "payload must contain the owning entity ID");
 		Check(payload.getValue<std::string>("subscriberId") == tag.subscriber, "payload must contain the subscriber ID");
 	}
 
 	void TestDeviceAdded() {
 		const auto tag = InventoryTag();
-		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag), "device add must publish");
+		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag, VenueEntityId),
+			  "device add must publish");
 		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
 		Check(payload->getValue<std::string>("event") == "device_added", "event must be device_added");
-		CheckInventoryFields(*payload, tag);
+		CheckInventoryFields(*payload, tag, VenueEntityId);
 		Check(payload->getValue<std::string>("platform") == tag.platform, "device add must include its platform");
 		Check(!payload->has("previousVenueId"), "device add must omit the previous venue");
 	}
@@ -126,7 +128,7 @@ namespace {
 	void TestDefaultPlatform() {
 		auto tag = InventoryTag();
 		tag.platform.clear();
-		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag),
+		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag, VenueEntityId),
 			  "device add with an unspecified platform must publish");
 		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
 		Check(payload->getValue<std::string>("platform") == "AP", "default platform must be AP");
@@ -134,11 +136,11 @@ namespace {
 
 	void TestDeviceDeleted() {
 		const auto tag = InventoryTag();
-		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, tag),
+		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, tag, VenueEntityId),
 			  "device delete must publish");
 		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
 		Check(payload->getValue<std::string>("event") == "device_deleted", "event must be device_deleted");
-		CheckInventoryFields(*payload, tag);
+		CheckInventoryFields(*payload, tag, VenueEntityId);
 		Check(!payload->has("previousVenueId"), "device delete must omit the previous venue");
 		Check(!payload->has("platform"), "device delete must omit the platform");
 	}
@@ -147,14 +149,16 @@ namespace {
 						  const std::string &entity = "") {
 		auto tag = InventoryTag();
 		tag.venue = venue;
-		tag.entity = entity;
+		if (venue.empty()) {
+			tag.entity = entity;
+		}
 		tag.subscriber.clear();
-		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated, tag, previousVenue),
+		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated, tag, entity, previousVenue),
 			  "venue update must publish");
 		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
 		Check(payload->getValue<std::string>("event") == "device_venue_updated",
 			  "event must be device_venue_updated");
-		CheckInventoryFields(*payload, tag);
+		CheckInventoryFields(*payload, tag, entity);
 		Check(payload->getValue<std::string>("previousVenueId") == previousVenue,
 			  "venue update must carry the previous venue");
 		Check(!payload->has("platform"), "venue update must omit the platform");
@@ -163,13 +167,21 @@ namespace {
 	void TestMissingSerialNumber() {
 		auto tag = InventoryTag();
 		tag.serialNumber.clear();
-		Check(!PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag),
+		Check(!PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag, VenueEntityId),
 			  "an empty serial number must be rejected");
 		tag.serialNumber = " \t";
-		Check(!PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag),
+		Check(!PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag, VenueEntityId),
 			  "a whitespace-only serial number must be rejected");
 		Check(KafkaManager()->ProducerThr_.Queue_.size() == 0,
 			  "a rejected event must stay out of the producer queue");
+	}
+
+	void TestVenueWithoutEntity() {
+		const auto tag = InventoryTag();
+		Check(!PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag, ""),
+			  "a venue-assigned device must have a resolved entity before publishing");
+		Check(KafkaManager()->ProducerThr_.Queue_.size() == 0,
+			  "an event without venue ownership must stay out of the producer queue");
 	}
 
 	void TestVenueProvisioningChange() {
@@ -198,7 +210,7 @@ namespace {
 		DbTransaction tx(pool.get(), logger);
 		InsertInventoryRow(tx.Session(), tag.info.id, tag.serialNumber);
 		tx.AfterCommit([device = tag]() {
-			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device);
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device, VenueEntityId);
 		});
 		const auto committedTag = std::move(tag);
 
@@ -209,7 +221,7 @@ namespace {
 		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
 		Check(payload->getValue<std::string>("event") == "device_added",
 			  "a committed inventory creation must publish device_added");
-		CheckInventoryFields(*payload, committedTag);
+		CheckInventoryFields(*payload, committedTag, VenueEntityId);
 		auto session = pool.get();
 		Check(FindInventoryId(session, committedTag.serialNumber) == committedTag.info.id,
 			  "committed inventory row must be visible");
@@ -222,7 +234,7 @@ namespace {
 		DbTransaction tx(pool.get(), logger);
 		InsertInventoryRow(tx.Session(), tag.info.id, tag.serialNumber);
 		tx.AfterCommit([device = tag]() {
-			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device);
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device, VenueEntityId);
 		});
 		tx.MarkFailed("", "simulated inventory operation failure");
 		Check(tx.Rollback(), "the failed inventory transaction must roll back");
@@ -246,7 +258,7 @@ namespace {
 				  "the first pass must see no matching inventory row");
 			InsertInventoryRow(tx.Session(), tag.info.id, tag.serialNumber);
 			tx.AfterCommit([device = tag]() {
-				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device);
+				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, device, VenueEntityId);
 			});
 			tx.MarkFailed("23505", "simulated concurrent inventory creation");
 			return false;
@@ -294,11 +306,12 @@ int main() {
 	TestDeviceAdded();
 	TestDefaultPlatform();
 	TestDeviceDeleted();
-	CheckVenueChange("", "venue-1");
-	CheckVenueChange("venue-1", "venue-2");
+	CheckVenueChange("", "venue-1", VenueEntityId);
+	CheckVenueChange("venue-1", "venue-2", "entity-2");
 	CheckVenueChange("venue-2", "");
 	CheckVenueChange("venue-2", "", "entity-2");
 	TestMissingSerialNumber();
+	TestVenueWithoutEntity();
 	TestVenueProvisioningChange();
 	TestTransactionalDeviceAdded();
 	KafkaManager()->KafkaEnabled_ = false;
