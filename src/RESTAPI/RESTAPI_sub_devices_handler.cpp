@@ -22,27 +22,6 @@
 #include <algorithm>
 
 namespace OpenWifi {
-	void RESTAPI_sub_devices_handler::CleanupSubscriberConfigurationRecord(
-		const std::string &deviceConfiguration) {
-		if (deviceConfiguration.empty()) {
-			return;
-		}
-
-		auto &configurationDB = StorageService()->ConfigurationDB();
-
-
-		// Only delete dedicated subscriber configuration records. Never delete administrator templates.
-		ProvObjects::DeviceConfiguration configRecord;
-		if (configurationDB.GetRecord("id", deviceConfiguration, configRecord) &&
-			configRecord.subscriberOnly) {
-			if (!configurationDB.DeleteRecord("id", deviceConfiguration)) {
-				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_DELETE]: Failed to delete "
-												   "configuration [{}].",
-												   deviceConfiguration));
-			}
-		}
-	}
-
 	bool RESTAPI_sub_devices_handler::PushConfigurationToDevice(const std::string &SerialNumber) {
 		auto Device = std::make_shared<APConfig>(SerialNumber, Logger());
 		auto Configuration = Poco::makeShared<Poco::JSON::Object>();
@@ -160,7 +139,7 @@ namespace OpenWifi {
 	}
 
 	bool RESTAPI_sub_devices_handler::UpdateConfiguration(
-		const std::string &uuid, SubscriberDeviceDB::RecordName &existingObject,
+		DbTransaction &tx, SubscriberDeviceDB::RecordName &existingObject,
 		SubscriberDeviceDB::RecordName &updateObject, const Poco::JSON::Object::Ptr &rawObject,
 		bool &hasUpdatedConfiguration) {
 		hasUpdatedConfiguration = false;
@@ -194,7 +173,11 @@ namespace OpenWifi {
 				ProvObjects::DeviceConfiguration existingConfigurationRecord;
 				const auto hasExistingConfigurationRecord =
 					!effectiveConfigurationId.empty() &&
-					configurationDB.GetRecord("id", effectiveConfigurationId, existingConfigurationRecord);
+					configurationDB.GetRecordForMutation(tx, effectiveConfigurationId, existingConfigurationRecord);
+				if (tx.HasFailed()) {
+					InternalError(RESTAPI::Errors::RecordNotUpdated);
+					return false;
+				}
 
 				if (hasExistingConfigurationRecord) {
 					const auto sameConfiguration =
@@ -219,7 +202,7 @@ namespace OpenWifi {
 							return false;
 						}
 
-						if (!configurationDB.UpdateRecord("id", existingConfigurationRecord.info.id,
+						if (!configurationDB.UpdateRecord(tx, "id", existingConfigurationRecord.info.id,
 														  existingConfigurationRecord)) {
 							InternalError(RESTAPI::Errors::RecordNotUpdated);
 							return false;
@@ -229,7 +212,7 @@ namespace OpenWifi {
 					updateObject.deviceConfiguration = existingConfigurationRecord.info.id;
 					updateObject.configuration.clear();
 				} else {
-					if (!CreateConfigurationRecord(updateObject)) {
+					if (!CreateConfigurationRecord(tx, updateObject)) {
 						return false;
 					}
 					hasUpdatedConfiguration = true;
@@ -249,16 +232,10 @@ namespace OpenWifi {
 		}
 
 		existingObject = projectedObject;
-		if (!DB_.UpdateRecord("id", uuid, existingObject)) {
+		if (!DB_.UpdateRecord(tx, "id", existingObject.info.id, existingObject)) {
 			InternalError(RESTAPI::Errors::RecordNotUpdated);
 			return false;
 		}
-		if (rawObject->has("configuration") && updateObject.configuration.empty() &&
-			!beforeUpdate.deviceConfiguration.empty() &&
-			existingObject.deviceConfiguration.empty()) {
-			CleanupSubscriberConfigurationRecord(beforeUpdate.deviceConfiguration);
-		}
-
 		const auto hasDeviceConfigurationReferenceChange =
 			rawObject->has("deviceConfiguration") &&
 			beforeUpdate.deviceConfiguration != existingObject.deviceConfiguration;
@@ -269,7 +246,7 @@ namespace OpenWifi {
 	}
 
 	bool RESTAPI_sub_devices_handler::CreateConfigurationRecord(
-		SubscriberDeviceDB::RecordName &newObject) {
+		DbTransaction &tx, SubscriberDeviceDB::RecordName &newObject) {
 		if (newObject.configuration.empty()) {
 			return true;
 		}
@@ -296,7 +273,7 @@ namespace OpenWifi {
 			return false;
 		}
 
-		if (!StorageService()->ConfigurationDB().CreateRecord(subscriberConfiguration)) {
+		if (!StorageService()->ConfigurationDB().CreateRecord(tx, subscriberConfiguration)) {
 			InternalError(RESTAPI::Errors::RecordNotCreated);
 			return false;
 		}
@@ -365,23 +342,6 @@ namespace OpenWifi {
 
 		if (!ValidateRequestFields(newObject)) {
 			return false;
-		}
-		if (IsSubscriber()) {
-			ProvObjects::InventoryTag inventory;
-			if (!StorageService()->InventoryDB().GetRecord("serialNumber", newObject.serialNumber, inventory)) {
-				NotFound();
-				return false;
-			}
-			if (!inventory.subscriber.empty() && inventory.subscriber != newObject.subscriberId) {
-				NotFound();
-				return false;
-			}
-			newObject.deviceType = inventory.deviceType;
-			newObject.managementPolicy = inventory.managementPolicy;
-			newObject.deviceRules = inventory.deviceRules;
-			newObject.state = inventory.state;
-			newObject.locale = inventory.locale;
-			newObject.realMacAddress = inventory.realMacAddress;
 		}
 
 		return true;
@@ -518,210 +478,168 @@ namespace OpenWifi {
 		return true;
 	}
 
-	bool RESTAPI_sub_devices_handler::CreateSubscriberDeviceRecord(
-		const SubscriberDeviceDB::RecordName &newObject) {
-		if (!DB_.CreateRecord(newObject)) {
-			InternalError(RESTAPI::Errors::RecordNotCreated);
+	bool RESTAPI_sub_devices_handler::PrepareInventoryPlacement(
+		const std::string &serial, const std::string &subscriberId,
+		ProvObjects::InventoryTag &inventory, std::string &venueId) {
+		auto *storage = StorageService();
+		auto &db = storage->InventoryDB();
+		db.GetRecord("serialNumber", serial, inventory);
+		if (IsSubscriber() && (inventory.info.id.empty() ||
+			(!inventory.subscriber.empty() && inventory.subscriber != subscriberId))) {
+			NotFound();
+			return false;
+		}
+
+		ProvObjects::Venue venue;
+		if (subscriberId.empty() || !storage->VenueDB().GetRecord("subscriber", subscriberId, venue)) {
+			return true;
+		}
+		venueId = venue.info.id;
+		if (IsInternalServiceOnly() || UserInfo_.userinfo.userRole == SecurityObjects::ROOT ||
+			(inventory.venue == venueId && inventory.entity.empty())) {
+			return true;
+		}
+
+		ProvObjects::InventoryTag destination;
+		destination.venue = venueId;
+		const auto targetEntity = db.ResolveLifecycleEntity(destination);
+		// Inventory with both fields set must pass the direct-entity check too.
+		const auto sourceEntity = inventory.entity.empty() ? db.ResolveLifecycleEntity(inventory)
+														   : std::optional<std::string>{inventory.entity};
+		if (IsSubscriber()) {
+			if (!targetEntity || !sourceEntity ||
+				(!sourceEntity->empty() && *sourceEntity != *targetEntity)) {
+				NotFound();
+				return false;
+			}
+			return true;
+		}
+
+		const auto &method = Poco::Net::HTTPRequest::HTTP_PUT;
+		const bool sourceAllowed = sourceEntity &&
+			((inventory.venue.empty() && inventory.entity.empty()) ||
+			 (inventory.entity.empty() && IsScopeAuthorized(*sourceEntity, inventory.venue, "inventory", method)) ||
+			 (!inventory.entity.empty() && IsScopeAuthorized(*sourceEntity, "", "inventory", method)));
+		bool sourceVenueAllowed = true;
+		if (!inventory.venue.empty() && !inventory.entity.empty()) {
+			const auto venueEntity = db.ResolveLifecycleEntity(inventory);
+			sourceVenueAllowed = venueEntity && IsScopeAuthorized(*venueEntity, inventory.venue, "inventory", method);
+		}
+		if (!sourceAllowed || !sourceVenueAllowed || !targetEntity ||
+			!IsScopeAuthorized(*targetEntity, venueId, "inventory", method)) {
+			UnAuthorized(RESTAPI::Errors::ACCESS_DENIED, "Inventory placement transfer is outside the caller's scope.");
 			return false;
 		}
 		return true;
 	}
 
-	bool RESTAPI_sub_devices_handler::CreateInventoryRecord(
-		const SubscriberDeviceDB::RecordName &newObject) {
-		poco_information(Logger(),
-						 fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: start "
-									 "serial=[{}], subscriber=[{}], deviceConfiguration=[{}].",
-									 newObject.serialNumber, newObject.subscriberId,
-									 newObject.deviceConfiguration));
+	bool RESTAPI_sub_devices_handler::LockInventory(DbTransaction &tx, const std::string &serial,
+													  ProvObjects::InventoryTag &inventory) {
+		auto &db = StorageService()->InventoryDB();
+		ProvObjects::InventoryTag found;
+		if (db.GetRecord(tx, "serialNumber", serial, found)) {
+			db.GetRecordForMutation(tx, found.info.id, inventory);
+		}
+		return !tx.HasFailed();
+	}
+
+	bool RESTAPI_sub_devices_handler::InventoryPlacementMatches(
+		const ProvObjects::InventoryTag &expected, const ProvObjects::InventoryTag &locked) const {
+		return IsInternalServiceOnly() || UserInfo_.userinfo.userRole == SecurityObjects::ROOT ||
+			(expected.info.id == locked.info.id && expected.venue == locked.venue &&
+			 expected.entity == locked.entity && expected.subscriber == locked.subscriber);
+	}
+
+	bool RESTAPI_sub_devices_handler::SaveInventory(
+		DbTransaction &tx, const SubscriberDeviceDB::RecordName &device,
+		const ProvObjects::InventoryTag &before, const std::string &venueId, bool setConfiguration) {
 		auto *storage = StorageService();
-		auto &inventoryDB = storage->InventoryDB();
+		auto &db = storage->InventoryDB();
 		auto &venues = storage->VenueDB();
-		ProvObjects::InventoryTag inventoryRecord;
-		ProvObjects::Venue venueRecord;
-		std::string resolvedVenueId;
-		if (!newObject.subscriberId.empty() &&
-			venues.GetRecord("subscriber", newObject.subscriberId, venueRecord)) {
-			resolvedVenueId = venueRecord.info.id;
-			poco_information(Logger(),
-							 fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-										 "resolved venue=[{}] for subscriber=[{}].",
-										 resolvedVenueId, newObject.subscriberId));
-		} else {
-			poco_information(Logger(),
-							 fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-										 "no venue found for subscriber=[{}]. venue stays "
-										 "as-is/empty.",
-										 newObject.subscriberId));
+
+		// Scope was checked before opening the transaction. Confirm the same subscriber venue
+		// still applies before writing the placement.
+		ProvObjects::Venue venue;
+		if (!device.subscriberId.empty()) {
+			venues.GetRecord(tx, "subscriber", device.subscriberId, venue);
 		}
-
-		if (inventoryDB.GetRecord("serialNumber", newObject.serialNumber, inventoryRecord)) {
-			const auto inventoryId = inventoryRecord.info.id;
-			ProvObjects::InventoryTag persistedRecord;
-			try {
-				auto tx = storage->BeginTransaction();
-				if (!inventoryDB.GetRecordForMutation(tx, inventoryId, inventoryRecord)) {
-					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-						"failed to load existing inventory id=[{}] for serial=[{}].", inventoryId,
-						newObject.serialNumber));
-					return false;
-				}
-				const auto before = inventoryRecord;
-				inventoryRecord.subscriber = newObject.subscriberId;
-				inventoryRecord.deviceType = newObject.deviceType;
-				inventoryRecord.managementPolicy = newObject.managementPolicy;
-				if (!newObject.deviceConfiguration.empty()) {
-					inventoryRecord.deviceConfiguration = newObject.deviceConfiguration;
-				}
-				inventoryRecord.deviceRules = newObject.deviceRules;
-				inventoryRecord.state = newObject.state;
-				inventoryRecord.locale = newObject.locale;
-				inventoryRecord.realMacAddress = newObject.realMacAddress;
-				if (!resolvedVenueId.empty()) {
-					inventoryRecord.venue = resolvedVenueId;
-				}
-				inventoryRecord.info.modified = Utils::Now();
-
-				// MySQL can report zero rows for an exactly identical projected update.
-				const auto unchanged = inventoryDB.IsMySQL() &&
-					inventoryRecord.info.modified == before.info.modified &&
-					inventoryRecord.subscriber == before.subscriber &&
-					inventoryRecord.deviceType == before.deviceType &&
-					inventoryRecord.managementPolicy == before.managementPolicy &&
-					inventoryRecord.deviceConfiguration == before.deviceConfiguration &&
-					inventoryRecord.deviceRules.rcOnly == before.deviceRules.rcOnly &&
-					inventoryRecord.deviceRules.rrm == before.deviceRules.rrm &&
-					inventoryRecord.deviceRules.firmwareUpgrade ==
-						before.deviceRules.firmwareUpgrade &&
-					inventoryRecord.state == before.state &&
-					inventoryRecord.locale == before.locale &&
-					inventoryRecord.realMacAddress == before.realMacAddress &&
-					inventoryRecord.venue == before.venue;
-				if (!unchanged &&
-					!inventoryDB.UpdateRecord(tx, "id", inventoryRecord.info.id, inventoryRecord)) {
-					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-						"failed to update existing inventory id=[{}] for serial=[{}].", inventoryId,
-						newObject.serialNumber));
-					return false;
-				}
-				if (!unchanged && !inventoryDB.GetRecordForMutation(
-						tx, inventoryRecord.info.id, persistedRecord)) {
-					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-						"failed to reload existing inventory id=[{}] for serial=[{}].", inventoryId,
-						newObject.serialNumber));
-					return false;
-				}
-				if (unchanged) {
-					persistedRecord = before;
-				}
-				if (!MoveUsage(tx, storage->PolicyDB(), inventoryDB, before.managementPolicy,
-							   persistedRecord.managementPolicy, inventoryId) ||
-					!MoveUsage(tx, storage->ConfigurationDB(), inventoryDB, before.deviceConfiguration,
-							   persistedRecord.deviceConfiguration, inventoryId) ||
-					!inventoryDB.MovePlacement(tx, before, persistedRecord)) {
-					return false;
-				}
-				if (before.venue == persistedRecord.venue) {
-					// Preserve the same-venue repair for legacy inventory with a missing membership.
-					// A missing venue row remains acceptable for an unchanged placement.
-					if (!venues.ManipulateVectorMember(tx, &ProvObjects::Venue::devices,
-													   persistedRecord.venue, inventoryId, true) &&
-						tx.HasFailed()) {
-						return false;
-					}
-				} else {
-					const auto entityId = inventoryDB.ResolveLifecycleEntity(persistedRecord, &tx);
-					if (!entityId) {
-						return false;
-					}
-					tx.AfterCommit([persistedRecord, previousVenue = before.venue, entityId = *entityId]() {
-						PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated,
-													persistedRecord, entityId, previousVenue);
-					});
-				}
-				if (!tx.Commit()) {
-					poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-						"failed to commit existing inventory id=[{}] for serial=[{}].", inventoryId,
-						newObject.serialNumber));
-					return false;
-				}
-				inventoryRecord = persistedRecord;
-			} catch (const Poco::Exception &e) {
-				Logger().log(e);
-				return false;
-			}
-
-			SerialNumberCache()->AddSerialNumber(newObject.serialNumber, newObject.deviceType);
-
-			poco_information(Logger(),
-							 fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-										 "updated existing inventory id=[{}], venue=[{}], "
-										 "deviceConfiguration=[{}], subscriber=[{}].",
-										 inventoryRecord.info.id, inventoryRecord.venue,
-										 inventoryRecord.deviceConfiguration,
-										 inventoryRecord.subscriber));
-			return true;
-		}
-
-		ProvObjects::CreateObjectInfo(UserInfo_.userinfo, inventoryRecord.info);
-		inventoryRecord.info.name = newObject.serialNumber;
-		inventoryRecord.serialNumber = newObject.serialNumber;
-		inventoryRecord.subscriber = newObject.subscriberId;
-		inventoryRecord.deviceType = newObject.deviceType;
-		inventoryRecord.managementPolicy = newObject.managementPolicy;
-		inventoryRecord.deviceConfiguration = newObject.deviceConfiguration;
-		inventoryRecord.deviceRules = newObject.deviceRules;
-		inventoryRecord.state = newObject.state;
-		inventoryRecord.locale = newObject.locale;
-		inventoryRecord.realMacAddress = newObject.realMacAddress;
-		inventoryRecord.devClass = "any";
-		inventoryRecord.platform = "AP";
-		inventoryRecord.venue = resolvedVenueId;
-
-		ProvObjects::InventoryTag persistedRecord;
-		try {
-			auto tx = storage->BeginTransaction();
-			if (!inventoryDB.CreateRecord(tx, inventoryRecord) ||
-				!inventoryDB.GetRecordForMutation(tx, inventoryRecord.info.id, persistedRecord)) {
-				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to create or reload "
-					"inventory record for serial [{}].", newObject.serialNumber));
-				return false;
-			}
-			const auto entityId = inventoryDB.ResolveLifecycleEntity(persistedRecord, &tx);
-			if (!entityId) {
-				return false;
-			}
-			const auto &id = persistedRecord.info.id;
-			if (!MoveUsage(tx, storage->PolicyDB(), inventoryDB, "", persistedRecord.managementPolicy, id) ||
-				!MoveUsage(tx, storage->ConfigurationDB(), inventoryDB, "", persistedRecord.deviceConfiguration, id) ||
-				!inventoryDB.MovePlacement(tx, {}, persistedRecord)) {
-				return false;
-			}
-			tx.AfterCommit([persistedRecord, entityId = *entityId]() {
-				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, persistedRecord, entityId);
-			});
-			if (!tx.Commit()) {
-				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to commit "
-					"inventory record for serial [{}].", newObject.serialNumber));
-				return false;
-			}
-		} catch (const Poco::Exception &e) {
-			Logger().log(e);
+		if (tx.HasFailed() || venue.info.id != venueId) {
 			return false;
 		}
 
-		inventoryRecord = persistedRecord;
+		auto inventory = before;
+		const bool creating = before.info.id.empty();
+		if (creating) {
+			ProvObjects::CreateObjectInfo(UserInfo_.userinfo, inventory.info);
+			inventory.info.name = device.serialNumber;
+			inventory.serialNumber = device.serialNumber;
+			inventory.devClass = "any";
+			inventory.platform = "AP";
+		} else {
+			inventory.info.modified = Utils::Now();
+		}
+		inventory.subscriber = device.subscriberId;
+		inventory.deviceType = device.deviceType;
+		inventory.managementPolicy = device.managementPolicy;
+		if (setConfiguration || !device.deviceConfiguration.empty()) {
+			inventory.deviceConfiguration = device.deviceConfiguration;
+		}
+		inventory.deviceRules = device.deviceRules;
+		inventory.state = device.state;
+		inventory.locale = device.locale;
+		inventory.realMacAddress = device.realMacAddress;
+		if (!venueId.empty()) {
+			inventory.venue = venueId;
+			inventory.entity.clear();
+		}
 
-		poco_information(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-											   "created inventory id=[{}], venue=[{}], "
-											   "deviceConfiguration=[{}].",
-											   inventoryRecord.info.id, inventoryRecord.venue,
-											   inventoryRecord.deviceConfiguration));
+		bool unchanged = false;
+		if (!creating && db.IsMySQL()) {
+			InventoryDBRecordType oldValues, newValues;
+			db.Convert(before, oldValues);
+			db.Convert(inventory, newValues);
+			unchanged = oldValues == newValues;
+		}
 
-		SerialNumberCache()->AddSerialNumber(newObject.serialNumber, newObject.deviceType);
-		poco_information(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE][CreateInventoryRecord]: "
-											   "completed serial=[{}], inventoryId=[{}].",
-											   newObject.serialNumber, inventoryRecord.info.id));
+		auto saved = before;
+		if (!unchanged) {
+			const bool written = creating ? db.CreateRecord(tx, inventory)
+										  : db.UpdateRecord(tx, "id", inventory.info.id, inventory);
+			if (!written || !db.GetRecord(tx, "id", inventory.info.id, saved)) {
+				return false;
+			}
+		}
+
+		if (!MoveUsage(tx, storage->PolicyDB(), db, before.managementPolicy, saved.managementPolicy, saved.info.id) ||
+			!MoveUsage(tx, storage->ConfigurationDB(), db, before.deviceConfiguration,
+					   saved.deviceConfiguration, saved.info.id) ||
+			!db.MovePlacement(tx, before, saved)) {
+			return false;
+		}
+
+		const bool venueChanged = before.venue != saved.venue;
+		if (!creating && !venueChanged &&
+			!venues.ManipulateVectorMember(tx, &ProvObjects::Venue::devices, saved.venue, saved.info.id, true) &&
+			tx.HasFailed()) {
+			// A same-venue write repairs a missing membership when the venue still exists.
+			return false;
+		}
+
+		std::optional<std::string> entityId;
+		if (creating || venueChanged) {
+			entityId = db.ResolveLifecycleEntity(saved, &tx);
+			if (!entityId) {
+				return false;
+			}
+		}
+		tx.AfterCommit([saved, creating, entityId, previousVenue = before.venue]() {
+			SerialNumberCache()->AddSerialNumber(saved.serialNumber, saved.deviceType);
+			if (entityId) {
+				const auto event = creating ? DeviceLifecycleEvent::device_added
+											: DeviceLifecycleEvent::device_venue_updated;
+				PublishDeviceLifecycleEvent(event, saved, *entityId, previousVenue);
+			}
+		});
 		return true;
 	}
 
@@ -911,26 +829,6 @@ namespace OpenWifi {
 		}
 		try {
 			auto tx = StorageService()->BeginTransaction();
-			auto &inventoryDB = StorageService()->InventoryDB();
-			ProvObjects::InventoryTag inventory;
-			const bool hasInventory = inventoryDB.GetRecord(tx, "serialNumber", existingObject.serialNumber, inventory);
-			if (tx.HasFailed() ||
-				(hasInventory && !inventoryDB.GetRecordForMutation(tx, inventory.info.id, inventory))) {
-				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
-			}
-
-			std::optional<std::string> entityId;
-			if (hasInventory) {
-				entityId = inventoryDB.ResolveLifecycleEntity(inventory, &tx);
-				if (!entityId) {
-					if (tx.HasFailed()) {
-						return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
-					}
-					return BadRequest(RESTAPI::Errors::CouldNotBeDeleted,
-									  "Repair the inventory venue ownership before deleting this device.");
-				}
-			}
-
 			ProvObjects::SubscriberDevice lockedDevice;
 			if (!DB_.GetRecordForMutation(tx, existingObject.info.id, lockedDevice)) {
 				if (tx.HasFailed()) {
@@ -943,6 +841,25 @@ namespace OpenWifi {
 				lockedDevice.operatorId != existingObject.operatorId ||
 				lockedDevice.deviceGroup != existingObject.deviceGroup) {
 				return BadRequest(RESTAPI::Errors::StillInUse, "Subscriber device changed. Retry the request.");
+			}
+
+			auto &inventoryDB = StorageService()->InventoryDB();
+			ProvObjects::InventoryTag inventory;
+			if (!LockInventory(tx, existingObject.serialNumber, inventory)) {
+				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+			}
+			const bool hasInventory = !inventory.info.id.empty();
+
+			std::optional<std::string> entityId;
+			if (hasInventory) {
+				entityId = inventoryDB.ResolveLifecycleEntity(inventory, &tx);
+				if (!entityId) {
+					if (tx.HasFailed()) {
+						return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+					}
+					return BadRequest(RESTAPI::Errors::CouldNotBeDeleted,
+									  "Repair the inventory venue ownership before deleting this device.");
+				}
 			}
 
 			if (!DB_.DeleteRecord(tx, "id", lockedDevice.info.id) ||
@@ -997,22 +914,51 @@ namespace OpenWifi {
 									 newObject.subscriberId, newObject.serialNumber,
 									 newObject.deviceGroup));
 
-		if (!CreateConfigurationRecord(newObject)) {
+		ProvObjects::InventoryTag expectedInventory;
+		std::string venueId;
+		if (!PrepareInventoryPlacement(newObject.serialNumber, newObject.subscriberId, expectedInventory, venueId)) {
 			return;
 		}
-
 		ProvObjects::CreateObjectInfo(ParsedBody_, UserInfo_.userinfo, newObject.info);
-		if (!CreateSubscriberDeviceRecord(newObject)) {
-			return;
-		}
-
-		if (!CreateInventoryRecord(newObject)) {
-			if (!DB_.DeleteRecord("id", newObject.info.id)) {
-				poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to rollback "
-												   "subscriber-device [{}] after inventory create "
-												   "failure.",
-												   newObject.info.id));
+		try {
+			// A new claim has no subscriber-device row to lock. The existing
+			// inventory row, when present, serializes claims of the same serial.
+			auto tx = StorageService()->BeginTransaction();
+			ProvObjects::InventoryTag inventory;
+			if (!LockInventory(tx, newObject.serialNumber, inventory)) {
+				return InternalError(RESTAPI::Errors::RecordNotCreated);
 			}
+			if (!InventoryPlacementMatches(expectedInventory, inventory)) {
+				if (IsSubscriber()) {
+					return NotFound();
+				}
+				return BadRequest(RESTAPI::Errors::StillInUse, "Inventory placement changed. Retry the request.");
+			}
+
+			ProvObjects::SubscriberDevice claimed;
+			if (DB_.GetRecord(tx, "serialNumber", newObject.serialNumber, claimed)) {
+				return BadRequest(RESTAPI::Errors::SerialNumberExists);
+			}
+			if (tx.HasFailed()) {
+				return InternalError(RESTAPI::Errors::RecordNotCreated);
+			}
+			if (IsSubscriber()) {
+				newObject.deviceType = inventory.deviceType;
+				newObject.managementPolicy = inventory.managementPolicy;
+				newObject.deviceRules = inventory.deviceRules;
+				newObject.state = inventory.state;
+				newObject.locale = inventory.locale;
+				newObject.realMacAddress = inventory.realMacAddress;
+			}
+			if (!CreateConfigurationRecord(tx, newObject)) {
+				return;
+			}
+			if (!DB_.CreateRecord(tx, newObject) ||
+				!SaveInventory(tx, newObject, inventory, venueId, false) || !tx.Commit()) {
+				return InternalError(RESTAPI::Errors::RecordNotCreated);
+			}
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
 			return InternalError(RESTAPI::Errors::RecordNotCreated);
 		}
 
@@ -1052,17 +998,59 @@ namespace OpenWifi {
 		}
 
 		const auto &rawObject = ParsedBody_;
-		if (!UpdateConfiguration(uuid, existingObject, updateObject, rawObject,
-								 hasUpdatedConfiguration)) {
-			return;
-		}
-
-		const auto shouldSyncInventory =
-			hasUpdatedConfiguration || rawObject->has("subscriberId") ||
+		const bool setConfiguration = rawObject->has("deviceConfiguration") || rawObject->has("configuration");
+		const bool shouldSyncInventory = setConfiguration || rawObject->has("subscriberId") ||
 			rawObject->has("deviceType") || rawObject->has("managementPolicy") ||
 			rawObject->has("deviceRules") || rawObject->has("state") ||
 			rawObject->has("locale") || rawObject->has("realMacAddress");
-		if (shouldSyncInventory && !CreateInventoryRecord(existingObject)) {
+		auto subscriberId = existingObject.subscriberId;
+		AssignIfPresent(rawObject, "subscriberId", subscriberId);
+		ProvObjects::InventoryTag expectedInventory;
+		std::string venueId;
+		if (shouldSyncInventory &&
+			!PrepareInventoryPlacement(existingObject.serialNumber, subscriberId, expectedInventory, venueId)) {
+			return;
+		}
+
+		try {
+			auto tx = StorageService()->BeginTransaction();
+			ProvObjects::SubscriberDevice lockedDevice;
+			if (!DB_.GetRecordForMutation(tx, uuid, lockedDevice)) {
+				if (tx.HasFailed()) {
+					return InternalError(RESTAPI::Errors::RecordNotUpdated);
+				}
+				return NotFound();
+			}
+			ProvObjects::InventoryTag inventory;
+			if (!LockInventory(tx, existingObject.serialNumber, inventory)) {
+				return InternalError(RESTAPI::Errors::RecordNotUpdated);
+			}
+			if (lockedDevice.serialNumber != existingObject.serialNumber ||
+				lockedDevice.subscriberId != existingObject.subscriberId ||
+				lockedDevice.operatorId != existingObject.operatorId ||
+				lockedDevice.deviceGroup != existingObject.deviceGroup ||
+				(shouldSyncInventory && !InventoryPlacementMatches(expectedInventory, inventory))) {
+				return BadRequest(RESTAPI::Errors::StillInUse, "Subscriber device placement changed. Retry the request.");
+			}
+
+			const auto previousConfiguration = lockedDevice.deviceConfiguration;
+			existingObject = std::move(lockedDevice);
+			if (!UpdateConfiguration(tx, existingObject, updateObject, rawObject, hasUpdatedConfiguration)) {
+				return;
+			}
+			auto &inventoryDB = StorageService()->InventoryDB();
+			if (shouldSyncInventory && !SaveInventory(tx, existingObject, inventory, venueId, setConfiguration)) {
+				return InternalError(RESTAPI::Errors::RecordNotUpdated);
+			}
+			if (rawObject->has("configuration") && existingObject.deviceConfiguration.empty() &&
+				!inventoryDB.CleanupConfiguration(tx, previousConfiguration, "")) {
+				return InternalError(RESTAPI::Errors::RecordNotUpdated);
+			}
+			if (!tx.Commit()) {
+				return InternalError(RESTAPI::Errors::RecordNotUpdated);
+			}
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
 			return InternalError(RESTAPI::Errors::RecordNotUpdated);
 		}
 

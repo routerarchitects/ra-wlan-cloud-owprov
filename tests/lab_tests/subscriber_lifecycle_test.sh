@@ -32,6 +32,7 @@ device_type=edgecore_eap101
 fixture_number=0
 fault_function=""
 fault_table=inventory
+delete_gate_pid=""
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 declare -a fixture_serials=() fixture_users=() fixture_venues=() fixture_entities=() fixture_configs=()
@@ -66,9 +67,27 @@ remove_fault() {
     fi
 }
 
+close_delete_gate() {
+    if [[ -n $delete_gate_pid ]]; then
+        printf '%s\n' '\q' >&"$delete_gate_fd"
+        exec {delete_gate_fd}>&-
+        wait "$delete_gate_pid"
+        delete_gate_pid=""
+    fi
+}
+
+wait_for_db() {
+    local condition=$1 deadline=$((SECONDS + 6))
+    until [[ $(sql "$condition") == t ]]; do
+        (( SECONDS < deadline )) || fail "Database did not reach concurrency test checkpoint"
+        sleep 0.05
+    done
+}
+
 cleanup() {
     local status=$? cleanup_failed=0 value
     set +e
+    close_delete_gate || cleanup_failed=1
     remove_fault || cleanup_failed=1
     for value in "${fixture_serials[@]}"; do
         sql "DELETE FROM sub_devices4 WHERE lower(serialnumber)='$value';
@@ -453,6 +472,129 @@ assert_events none
 remove_fault
 echo 'PASS subscriber POST did not save inventory or publish an event when the membership write failed'
 
+# Change only the configuration reference, plus the required unchanged PUT fields.
+new_fixture
+create_device
+id=$(saved_inventory | jq -er .id)
+config_a=$(cat /proc/sys/kernel/random/uuid)
+config_b=$(cat /proc/sys/kernel/random/uuid)
+fixture_configs+=("$config_a" "$config_b")
+sql "INSERT INTO configurations
+        (id,name,description,notes,created,modified,configuration,deviceTypes,inUse,subscriberOnly)
+     VALUES ('$config_a','$config_a','','[]',1,1,'[]','[]','[]',false),
+            ('$config_b','$config_b','','[]',1,1,'[]','[]','[]',false);"
+put_body=$(jq -cn --arg serial "${serial^^}" --arg operator "$operator" --arg config "$config_a" '
+    {serialNumber:$serial,operatorId:$operator,deviceGroup:"olg",deviceConfiguration:$config}')
+http PUT "$api/subscriberDevice/$subscriber_device" 200 "$put_body"
+put_body=$(jq -c --arg config "$config_b" '.deviceConfiguration=$config' <<< "$put_body")
+install_fault deferred UPDATE
+offsets "$work/before"
+http PUT "$api/subscriberDevice/$subscriber_device" 500 "$put_body"
+require_commit_failure
+[[ $(sql "SELECT s.configuration=i.deviceconfiguration AND i.deviceconfiguration='$config_a'
+    AND (SELECT array_agg(id::text) FROM configurations
+         WHERE id IN ('$config_a','$config_b') AND inuse::jsonb ? 'inv:$id')=ARRAY['$config_a']
+    FROM sub_devices4 s JOIN inventory i USING (serialnumber) WHERE s.id='$subscriber_device';") == t ]] ||
+    fail 'Failed configuration change left inconsistent references'
+assert_events none
+remove_fault
+offsets "$work/before"
+http PUT "$api/subscriberDevice/$subscriber_device" 200 "$put_body"
+[[ $(sql "SELECT s.configuration=i.deviceconfiguration AND i.deviceconfiguration='$config_b'
+    AND (SELECT array_agg(id::text) FROM configurations
+         WHERE id IN ('$config_a','$config_b') AND inuse::jsonb ? 'inv:$id')=ARRAY['$config_b']
+    FROM sub_devices4 s JOIN inventory i USING (serialnumber) WHERE s.id='$subscriber_device';") == t ]] ||
+    fail 'Identical configuration retry failed to update both references'
+assert_events none
+echo 'PASS configuration-only PUT rolled back both references and identical retry saved both'
+
+# Pause DELETE after it holds the two device rows, then start PUT on that device.
+new_fixture
+create_device
+saved=$(saved_inventory)
+fault_function="${sql_prefix}_pending_delete"
+sql "CREATE FUNCTION $fault_function() RETURNS trigger LANGUAGE plpgsql AS \$\$
+     BEGIN
+         PERFORM set_config('lock_timeout', '10s', true);
+         PERFORM pg_advisory_xact_lock(hashtext('$fault_function'));
+         RETURN OLD;
+     END; \$\$;
+     CREATE TRIGGER $fault_function BEFORE DELETE ON inventory FOR EACH ROW
+     WHEN (lower(OLD.serialnumber)='$serial') EXECUTE FUNCTION $fault_function();"
+mkfifo "$work/delete-gate"
+exec {delete_gate_fd}<>"$work/delete-gate"
+docker exec -i "$postgres" psql -XqAt -v ON_ERROR_STOP=1 \
+    -U "${OWPROV_LIFECYCLE_PGUSER:-owprov}" -d "${OWPROV_LIFECYCLE_PGDATABASE:-owprov}" \
+    <"$work/delete-gate" >"$work/delete-gate.log" 2>&1 &
+delete_gate_pid=$!
+printf "%s\n" "SELECT pg_advisory_lock(hashtext('$fault_function'));" >&"$delete_gate_fd"
+wait_for_db "SELECT NOT pg_try_advisory_lock(hashtext('$fault_function'));"
+offsets "$work/before"
+curl -ksS --max-time 15 -X DELETE -H "Authorization: Bearer $token" \
+    -o "$work/deleting-body" -w '%{http_code}' "$api/subscriberDevice/$subscriber_device" \
+    >"$work/deleting-status" &
+deleting_pid=$!
+delete_waiter="SELECT pid FROM pg_stat_activity WHERE wait_event='advisory' AND query ILIKE 'delete from inventory%'"
+wait_for_db "SELECT EXISTS ($delete_waiter);"
+
+put_body=$(jq -cn --arg serial "${serial^^}" --arg operator "$operator" '
+    {serialNumber:$serial,operatorId:$operator,deviceGroup:"olg",locale:"fr"}')
+curl -ksS --max-time 15 -X PUT -H "Authorization: Bearer $token" \
+    -H 'Content-Type: application/json' --data "$put_body" -o "$work/updating-body" \
+    -w '%{http_code}' "$api/subscriberDevice/$subscriber_device" >"$work/updating-status" &
+updating_pid=$!
+wait_for_db "SELECT EXISTS (
+    SELECT 1 FROM pg_stat_activity p, ($delete_waiter) d
+    WHERE d.pid=ANY(pg_blocking_pids(p.pid)));"
+close_delete_gate
+wait "$deleting_pid"
+wait "$updating_pid"
+[[ $(cat "$work/deleting-status") == 200 && $(cat "$work/updating-status") == 404 ]] ||
+    fail "Expected DELETE 200 and PUT 404 during overlap: $(cat "$work/deleting-body" "$work/updating-body")"
+expect_rows 0 0
+assert_events device_deleted "$saved"
+remove_fault
+echo 'PASS concurrent PUT did not recreate inventory after DELETE'
+
+# Self-care cannot move another entity's direct inventory into its subscriber venue.
+next_serial
+transfer_venue="$operator-entity-transfer"
+make_venue "$transfer_venue" 00000000-0000-0000-0000-000000000005 "$entity_b"
+offsets "$work/before"
+http POST "$api/inventory/$serial" 200 \
+    "{\"name\":\"direct inventory\",\"serialNumber\":\"$serial\",\"entity\":\"$entity_a\",\"deviceType\":\"$device_type\",\"devClass\":\"entity\"}"
+saved=$(saved_inventory)
+id=$(jq -er .id <<< "$saved")
+assert_events device_added "$saved"
+offsets "$work/before"
+(
+    token=subscriber-test-token
+    http POST "$api/subscriberDevice/0" 404 "{\"serialNumber\":\"$serial\",\"name\":\"claim\",\"deviceGroup\":\"olg\"}"
+)
+expect_rows 1 0
+[[ $(saved_inventory) == "$saved" ]] || fail 'Denied transfer changed the stored placement'
+assert_events none
+echo 'PASS self-care could not transfer direct inventory across entities'
+
+# A root-authorized claim moves both memberships and reports the venue's owner.
+subscriber=$(cat /proc/sys/kernel/random/uuid)
+fixture_users+=("$subscriber")
+http POST "$owsec/subuser/0" 200 \
+    "{\"id\":\"$subscriber\",\"userId\":\"$subscriber\",\"name\":\"$subscriber\",\"email\":\"$subscriber@lab.invalid\"}"
+sql "UPDATE venues SET subscriber='$subscriber' WHERE id='$transfer_venue';"
+offsets "$work/before"
+http POST "$api/subscriberDevice/0" 200 \
+    "{\"name\":\"authorized claim\",\"serialNumber\":\"$serial\",\"operatorId\":\"$operator\",\"subscriberId\":\"$subscriber\",\"deviceGroup\":\"olg\",\"deviceType\":\"$device_type\"}"
+expect_rows 1 1
+saved=$(saved_inventory)
+expect_venue "$saved" "$transfer_venue"
+[[ $(jq -er .entity <<< "$saved") == '' ]] || fail 'Claim retained a direct entity for venue-attached inventory'
+[[ $(sql "SELECT count(*) FROM entities WHERE id='$entity_a' AND devices::jsonb ? '$id';") == 0 &&
+   $(sql "SELECT count(*) FROM venues WHERE id='$transfer_venue' AND devices::jsonb ? '$id';") == 1 ]] ||
+    fail 'Claim did not transfer the membership'
+assert_events device_venue_updated "$saved" '' "$entity_b"
+echo 'PASS authorized claim transferred direct inventory and published the owning entity'
+
 for mode in zero_row deferred; do
     new_fixture
     install_fault "$mode" INSERT
@@ -479,8 +621,8 @@ for mode in zero_row deferred; do
     device_request PUT "$subscriber_device" 500 fr
     expect_rows 1 1
     [[ $(saved_inventory) == "$saved" ]] || fail 'Failed PUT changed saved inventory identity, venue, or locale'
-    [[ $(sql "SELECT locale FROM sub_devices4 WHERE id='$subscriber_device';") == fr ]] ||
-        fail 'Failed PUT did not preserve the preceding subscriber-device write'
+    [[ $(sql "SELECT locale FROM sub_devices4 WHERE id='$subscriber_device';") == en ]] ||
+        fail 'Failed PUT did not roll back the subscriber-device write'
     [[ $mode != deferred ]] || require_commit_failure
     assert_events none
     echo "PASS PUT $mode 500, original inventory venue retained, no event"
