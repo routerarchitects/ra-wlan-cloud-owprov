@@ -43,3 +43,18 @@ committed changes in a different order from their database commits. Treat the
 timestamp as event metadata. Consumers should tolerate duplicates and use
 authoritative inventory when they need to reconcile missing or out-of-order
 updates.
+
+## Signup and startup repair
+
+Signup completion updates the subscriber link, MAC address, and signup state
+on an existing inventory row. Timeout cleanup can clear that link and add a
+release note when the row belongs to the expired signup. These workflows do
+not create or delete inventory or change its venue, so they do not emit a
+lifecycle event. A consumer that tracks subscriber ownership must reconcile it
+with OWPROV inventory.
+
+On startup, the consistency check clears inventory references to missing
+venues, entities, locations, and contacts, and normalizes legacy RRM rules.
+It updates inventory directly as part of startup repair and emits no lifecycle
+event. If it clears a venue, consumers can retain the old placement until they
+reconcile against OWPROV inventory.
