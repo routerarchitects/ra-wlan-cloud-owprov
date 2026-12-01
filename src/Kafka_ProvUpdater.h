@@ -4,9 +4,11 @@
 
 #pragma once
 
+#include "Poco/String.h"
 #include "RESTObjects/RESTAPI_ProvObjects.h"
 #include "framework/KafkaManager.h"
 #include "framework/KafkaTopics.h"
+#include "framework/utils.h"
 #include "fmt/format.h"
 
 namespace OpenWifi {
@@ -59,6 +61,58 @@ namespace OpenWifi {
 		KafkaManager()->PostMessage(KafkaTopics::PROVISIONING_CHANGE, Key, Payload, true,
 									KAFKA_PARTITION_UNASSIGNED);
 
+		return true;
+	}
+
+	enum class DeviceLifecycleEvent { device_added, device_deleted, device_venue_updated };
+
+	inline const char *DeviceLifecycleEventName(DeviceLifecycleEvent event) {
+		switch (event) {
+		case DeviceLifecycleEvent::device_added:
+			return "device_added";
+		case DeviceLifecycleEvent::device_deleted:
+			return "device_deleted";
+		case DeviceLifecycleEvent::device_venue_updated:
+			return "device_venue_updated";
+		}
+		return "";
+	}
+
+	inline bool PublishDeviceLifecycleEvent(DeviceLifecycleEvent event,
+											const ProvObjects::InventoryTag &tag,
+											const std::string &entityId,
+											const std::string &previousVenueId = "") {
+		const std::string CanonicalSerial = Poco::toLower(Poco::trim(tag.serialNumber));
+		if (CanonicalSerial.empty()) {
+			poco_warning(KafkaManager()->Logger(),
+						 "Cannot publish Kafka device lifecycle event: missing serial number");
+			return false;
+		}
+		if (!tag.venue.empty() && entityId.empty()) {
+			poco_warning(KafkaManager()->Logger(),
+						 fmt::format("Cannot publish device lifecycle event for venue '{}': missing entity ID",
+									 tag.venue));
+			return false;
+		}
+
+		Poco::JSON::Object Payload;
+		Payload.set("event", DeviceLifecycleEventName(event));
+		Payload.set("serialNumber", CanonicalSerial);
+		Payload.set("id", tag.info.id);
+		Payload.set("timestamp", Utils::Now());
+		Payload.set("venueId", tag.venue);
+		Payload.set("deviceType", tag.deviceType);
+		Payload.set("entityId", entityId);
+		Payload.set("subscriberId", tag.subscriber);
+		if (event == DeviceLifecycleEvent::device_venue_updated) {
+			Payload.set("previousVenueId", previousVenueId);
+		}
+		if (event == DeviceLifecycleEvent::device_added) {
+			Payload.set("platform", tag.platform.empty() ? std::string("AP") : tag.platform);
+		}
+
+		KafkaManager()->PostMessage(KafkaTopics::DEVICE_LIFECYCLE, CanonicalSerial, Payload, true,
+									KAFKA_PARTITION_UNASSIGNED);
 		return true;
 	}
 } // namespace OpenWifi

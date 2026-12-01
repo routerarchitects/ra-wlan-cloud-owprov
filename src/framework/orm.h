@@ -1321,35 +1321,49 @@ namespace ORM {
 					tx.MarkFailed();
 					return false;
 				}
-				try {
-					// Cache_ is intentionally bypassed: a cached object cannot hold a PostgreSQL row lock.
-					Poco::Data::Statement Select(tx.Session());
-					RecordTuple RT;
-					std::string St = "select " + SelectFields_ + " from " + TableName_ + " where " + LowerFieldName + "=? limit 1 for update";
-					const auto &unwrapped = [&]() -> const auto & {
-						if constexpr (is_std_optional<std::decay_t<T>>::value) return *Value;
-						else return Value;
-					}();
-					auto tValue{unwrapped};
-					Select << ConvertParams(St), Poco::Data::Keywords::into(RT), Poco::Data::Keywords::use(tValue);
-					if (Select.execute() == 1) {
-						Convert(RT, R);
-						return true;
-					}
-					// Row not found: not a transaction error. Caller decides how to handle.
-				} catch (const Poco::Exception &E) {
-					Logger_.log(E);
-					tx.MarkFailed(E);
-				} catch (const std::exception &E) {
-					Logger_.error("GetRecordForUpdate failed: " + std::string(E.what()));
-					tx.MarkFailed("", E.what());
-				} catch (...) {
-					Logger_.error("GetRecordForUpdate failed: unknown exception");
-					tx.MarkFailed();
+				if constexpr (is_std_optional<std::decay_t<T>>::value) {
+					return ReadLockedRecord(tx, LowerFieldName, *Value, R);
+				} else {
+					return ReadLockedRecord(tx, LowerFieldName, Value, R);
 				}
-				return false;
 			}
 		}
+
+		bool GetRecordForMutation(OpenWifi::DbTransaction &tx, const std::string &Id, RecordType &R) {
+			if (Type_ == OpenWifi::DBType::pgsql) {
+				return GetRecordForUpdate(tx, "id", Id, R);
+			}
+			if (Type_ == OpenWifi::DBType::mysql) {
+				return ReadLockedRecord(tx, "id", Id, R);
+			}
+			// SQLite protects the read snapshot when upgrading to a write transaction.
+			return GetRecord(tx, "id", Id, R);
+		}
+
+		template <typename Member>
+		bool ManipulateVectorMember(OpenWifi::DbTransaction &tx, Member Field, const std::string &Id,
+									const std::string &Value, bool Add) {
+			if (Id.empty()) {
+				return true;
+			}
+			RecordType R;
+			if (!GetRecordForMutation(tx, Id, R)) {
+				// Removing a reference from an already missing row is a no-op.
+				return !Add && !tx.HasFailed();
+			}
+			auto &Values = R.*Field;
+			const auto It = std::find(Values.begin(), Values.end(), Value);
+			if (Add && It == Values.end()) {
+				Values.push_back(Value);
+				std::sort(Values.begin(), Values.end());
+			} else if (!Add && It != Values.end()) {
+				Values.erase(It);
+			} else {
+				return true;
+			}
+			return UpdateRecord(tx, "id", Id, R);
+		}
+
 
 		bool GetRecords(OpenWifi::DbTransaction &tx,
 		                uint64_t Offset,
@@ -1396,7 +1410,13 @@ namespace ORM {
 				std::string St = "insert into  " + TableName_ + " ( " + SelectFields_ +
 				                 " ) values " + SelectList_;
 				Insert << ConvertParams(St), Poco::Data::Keywords::use(RT);
-				Insert.execute();
+				const auto AffectedRows = Insert.execute();
+				if (AffectedRows != 1) {
+					Logger_.warning(fmt::format("CreateRecord inserted {} rows in table '{}'.",
+												AffectedRows, TableName_));
+					tx.MarkFailed();
+					return false;
+				}
 				RegisterPostCommitInvalidation(tx, std::move(postCommitInvalidation));
 				return true;
 			} catch (const Poco::Exception &E) {
@@ -1560,6 +1580,34 @@ namespace ORM {
 			} catch (...) {
 				Logger_.error("Full cache invalidation failed: unknown exception");
 			}
+		}
+
+		template <typename T>
+		bool ReadLockedRecord(OpenWifi::DbTransaction &tx, const std::string &Field, const T &Value,
+							  RecordType &R) {
+			try {
+				Poco::Data::Statement Select(tx.Session());
+				RecordTuple RT;
+				auto BindValue = Value;
+				const auto Sql = "select " + SelectFields_ + " from " + TableName_ + " where " +
+								 Field + "=? limit 1 for update";
+				Select << ConvertParams(Sql), Poco::Data::Keywords::into(RT),
+					Poco::Data::Keywords::use(BindValue);
+				if (Select.execute() == 1) {
+					Convert(RT, R);
+					return true;
+				}
+			} catch (const Poco::Exception &E) {
+				Logger_.log(E);
+				tx.MarkFailed(E);
+			} catch (const std::exception &E) {
+				Logger_.error("GetRecordForUpdate failed: " + std::string(E.what()));
+				tx.MarkFailed("", E.what());
+			} catch (...) {
+				Logger_.error("GetRecordForUpdate failed: unknown exception");
+				tx.MarkFailed();
+			}
+			return false;
 		}
 
 		void RegisterPostCommitInvalidation(OpenWifi::DbTransaction &tx,

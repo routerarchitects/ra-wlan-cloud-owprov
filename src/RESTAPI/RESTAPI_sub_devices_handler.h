@@ -35,25 +35,27 @@ namespace OpenWifi {
 							 SubscriberDeviceDB::RecordName &updateObject);
 		bool ParsePostRequest(SubscriberDeviceDB::RecordName &newObject);
 		bool ValidateRequestFields(const SubscriberDeviceDB::RecordName &deviceObject);
-		bool CreateConfigurationRecord(SubscriberDeviceDB::RecordName &newObject);
-		bool UpdateConfiguration(const std::string &uuid,
+		bool CreateConfigurationRecord(DbTransaction &tx, SubscriberDeviceDB::RecordName &newObject);
+		bool UpdateConfiguration(DbTransaction &tx,
 								 SubscriberDeviceDB::RecordName &existingObject,
 								 SubscriberDeviceDB::RecordName &updateObject,
 								 const Poco::JSON::Object::Ptr &rawObject,
 								 bool &hasUpdatedConfiguration);
-		void CleanupSubscriberConfigurationRecord(const std::string &deviceConfiguration,
-													  const std::string &inventoryId);
 		bool ValidateDeviceGroupForUpdate(SubscriberDeviceDB::RecordName &existingObject,
 										  const SubscriberDeviceDB::RecordName &updateObject);
 		bool ValidateDeviceGroup(SubscriberDeviceDB::RecordName &newObject);
 		bool ApplyPutRequest(const SubscriberDeviceDB::RecordName &updateObject,
 							 SubscriberDeviceDB::RecordName &existingObject,
 							 const Poco::JSON::Object::Ptr &rawObject);
-		bool CreateInventoryRecord(const SubscriberDeviceDB::RecordName &newObject);
-		void CleanupInventoryAssociations(const ProvObjects::InventoryTag &inventoryRecord);
-		void
-		DeleteInventoryForSubscriberDevice(const ProvObjects::SubscriberDevice &existingObject);
-		bool CreateSubscriberDeviceRecord(const SubscriberDeviceDB::RecordName &newObject);
+		bool PrepareInventoryPlacement(const std::string &serial, const std::string &subscriberId,
+									   ProvObjects::InventoryTag &inventory, std::string &venueId);
+		bool LockInventory(DbTransaction &tx, const std::string &serial,
+						   ProvObjects::InventoryTag &inventory);
+		bool InventoryPlacementMatches(const ProvObjects::InventoryTag &expected,
+									   const ProvObjects::InventoryTag &locked) const;
+		bool SaveInventory(DbTransaction &tx, const SubscriberDeviceDB::RecordName &device,
+						   const ProvObjects::InventoryTag &before, const std::string &venueId,
+						   bool setConfiguration);
 		void ReturnSubscriberDeviceObject(const ProvObjects::SubscriberDevice &device);
 
 		SubscriberDeviceDB &DB_ = StorageService()->SubscriberDeviceDB();
