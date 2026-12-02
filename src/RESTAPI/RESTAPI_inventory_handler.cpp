@@ -244,9 +244,11 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::NameMustBeSet);
 		}
 
-		if (NewObject.deviceType.empty() ||
-			!DeviceTypeCache()->IsAcceptableDeviceType(NewObject.deviceType)) {
+		if (NewObject.deviceType.empty()) {
 			return BadRequest(RESTAPI::Errors::InvalidDeviceTypes);
+		}
+		if (!ValidateDeviceTypeResult(*this, DeviceTypeCache()->IsAcceptableDeviceType(NewObject.deviceType))) {
+			return;
 		}
 
 		if (OpenWifi::EntityDB::IsRoot(NewObject.entity) ||
@@ -442,10 +444,9 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::InvalidDeviceClass);
 		}
 
-		if (!NewObject.deviceType.empty() && NewObject.deviceType != Existing.deviceType) {
-			if (!DeviceTypeCache()->IsAcceptableDeviceType(NewObject.deviceType)) {
-				return BadRequest(RESTAPI::Errors::InvalidDeviceTypes);
-			}
+		if (!NewObject.deviceType.empty() && NewObject.deviceType != Existing.deviceType &&
+			!ValidateDeviceTypeResult(*this, DeviceTypeCache()->IsAcceptableDeviceType(NewObject.deviceType))) {
+			return;
 		}
 
 		if (!InventoryScopeMatches(Existing)) {
