@@ -2881,6 +2881,80 @@ static void test_send_timeout_on_stalled_peer() {
 }
 #endif
 
+#ifdef USE_POCO_REDIS
+static void test_raw_snapshot_and_refresh_lock(int redisPort) {
+    std::cout << "[Test] test_raw_snapshot_and_refresh_lock..." << std::endl;
+    const std::string snapKey = "owprov:device-types:v1:test";
+    const std::string lockKey = "owprov:device-types:refresh-lock:test";
+
+    try {
+        Poco::Redis::Client cleanupClient(GetTestRedisHost(), redisPort);
+        Poco::Redis::Array delCmd;
+        delCmd << "DEL" << snapKey << lockKey;
+        cleanupClient.execute<Poco::Int64>(delCmd);
+    } catch (...) {}
+
+    RedisCacheConfig cfg;
+    cfg.enabled = true;
+    cfg.host = GetTestRedisHost();
+    cfg.port = redisPort;
+    cfg.timeoutMs = 2000;
+
+    RedisCache cacheA(cfg, Poco::Logger::get("test-raw-a"));
+    RedisCache cacheB(cfg, Poco::Logger::get("test-raw-b"));
+
+    // 1. GetRaw on missing/empty key
+    TEST_ASSERT(!cacheA.GetRaw("").has_value(), "GetRaw with empty key must return nullopt");
+    TEST_ASSERT(!cacheA.GetRaw(snapKey).has_value(), "GetRaw on missing key must return nullopt");
+
+    // 2. AcquireLock: Acquired vs Busy
+    TEST_ASSERT(cacheA.AcquireLock(lockKey, "tok-A", 30000) == RedisCache::LockResult::Acquired,
+                "First AcquireLock must succeed");
+    TEST_ASSERT(cacheB.AcquireLock(lockKey, "tok-B", 30000) == RedisCache::LockResult::Busy,
+                "Competing AcquireLock while held must return Busy");
+
+    // 3. PublishIfLockOwned: wrong token rejected, matching token succeeds
+    TEST_ASSERT(!cacheB.PublishIfLockOwned(lockKey, "tok-B", snapKey, "{\"bad\":1}"),
+                "PublishIfLockOwned with wrong token must return false");
+    TEST_ASSERT(!cacheA.GetRaw(snapKey).has_value(),
+                "Snapshot must not be written when wrong token attempted publish");
+
+    TEST_ASSERT(cacheA.PublishIfLockOwned(lockKey, "tok-A", snapKey, "{\"deviceTypes\":[\"ap1\"]}"),
+                "PublishIfLockOwned with matching token must return true");
+    auto raw = cacheB.GetRaw(snapKey);
+    TEST_ASSERT(raw.has_value() && *raw == "{\"deviceTypes\":[\"ap1\"]}",
+                "Independent RedisCache client must see published snapshot via GetRaw");
+
+    // Stale token cannot overwrite existing snapshot
+    TEST_ASSERT(!cacheB.PublishIfLockOwned(lockKey, "tok-B", snapKey, "{\"deviceTypes\":[\"stale\"]}"),
+                "PublishIfLockOwned with stale token must not overwrite existing snapshot");
+    raw = cacheA.GetRaw(snapKey);
+    TEST_ASSERT(raw.has_value() && *raw == "{\"deviceTypes\":[\"ap1\"]}",
+                "Existing snapshot must remain unchanged after rejected publish");
+
+    // 4. ReleaseLockIfOwned: wrong token rejected, matching token deletes lock
+    TEST_ASSERT(!cacheB.ReleaseLockIfOwned(lockKey, "tok-B"),
+                "ReleaseLockIfOwned with wrong token must return false");
+    TEST_ASSERT(cacheB.AcquireLock(lockKey, "tok-B", 30000) == RedisCache::LockResult::Busy,
+                "Lock must still be held after wrong-token release attempt");
+
+    TEST_ASSERT(cacheA.ReleaseLockIfOwned(lockKey, "tok-A"),
+                "ReleaseLockIfOwned with matching token must return true");
+    TEST_ASSERT(cacheB.AcquireLock(lockKey, "tok-B", 30000) == RedisCache::LockResult::Acquired,
+                "Lock must be acquirable after owner release");
+    TEST_ASSERT(cacheB.ReleaseLockIfOwned(lockKey, "tok-B"), "Cleanup tok-B lock");
+
+    // 5. Disabled Redis -> AcquireLock returns Unavailable
+    RedisCacheConfig disabledCfg = cfg;
+    disabledCfg.enabled = false;
+    RedisCache disabledCache(disabledCfg, Poco::Logger::get("test-disabled"));
+    TEST_ASSERT(disabledCache.AcquireLock(lockKey, "tok-X", 30000) == RedisCache::LockResult::Unavailable,
+                "Disabled Redis must return LockResult::Unavailable");
+
+    std::cout << "  PASS: test_raw_snapshot_and_refresh_lock" << std::endl;
+}
+#endif
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     std::cout << "=== Running RedisCache Framework Tests ===" << std::endl;
@@ -2909,6 +2983,7 @@ int main(int argc, char **argv) {
         test_post_commit_and_rollback(redisPort);
         test_live_redis_outage_and_recovery(redisPort);
         test_stale_pool_purge_on_transport_failure(redisPort); // Finding 5B regression
+        test_raw_snapshot_and_refresh_lock(redisPort);
 #endif
     }
 

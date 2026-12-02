@@ -398,3 +398,15 @@ target_link_libraries(redis_cache_test PRIVATE
 
 add_test(NAME redis_cache_test COMMAND redis_cache_test)
 
+add_executable(device_type_cache_test
+        tests/framework_tests/DeviceTypeCache_test.cpp
+        src/framework/RedisCache.cpp
+)
+target_link_libraries(device_type_cache_test PRIVATE
+        ${Poco_LIBRARIES}
+        OpenSSL::Crypto
+        OpenSSL::SSL
+        fmt::fmt)
+
+add_test(NAME device_type_cache_test COMMAND device_type_cache_test)
+
