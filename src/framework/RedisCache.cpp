@@ -967,6 +967,86 @@ bool RedisCache::Invalidate(const std::string &Key, const std::string &Committed
 #endif
 }
 
+std::optional<std::string> RedisCache::GetRaw(const std::string &Key) {
+    if (Key.empty()) return std::nullopt;
+    std::optional<std::string> out;
+#ifdef USE_POCO_REDIS
+    Impl_->Execute("GET_RAW", Key, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array Cmd;
+            Cmd << "GET" << Key;
+            auto reply = client.execute<Poco::Redis::BulkString>(Cmd);
+            if (!reply.isNull()) out = reply.value();
+        });
+#endif
+    return out;
+}
+
+RedisCache::LockResult RedisCache::AcquireLock(const std::string &LockKey, const std::string &Token, int TtlMs) {
+    if (LockKey.empty() || Token.empty() || TtlMs <= 0) return LockResult::Unavailable;
+#ifdef USE_POCO_REDIS
+    static constexpr const char *ACQUIRE_LOCK_LUA =
+        "if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return 1 end\n"
+        "return 0\n";
+    bool acquired = false;
+    const bool executed = Impl_->Execute("ACQUIRE_LOCK", LockKey, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array EvalCmd;
+            EvalCmd << "EVAL" << ACQUIRE_LOCK_LUA << "1"
+                    << LockKey << Token << std::to_string(TtlMs);
+            acquired = (client.execute<Poco::Int64>(EvalCmd) == 1);
+        });
+    if (!executed) return LockResult::Unavailable;
+    return acquired ? LockResult::Acquired : LockResult::Busy;
+#else
+    (void)Token; (void)TtlMs;
+    return LockResult::Unavailable;
+#endif
+}
+
+bool RedisCache::PublishIfLockOwned(const std::string &LockKey, const std::string &Token,
+                                    const std::string &SnapshotKey, const std::string &SnapshotValue) {
+    if (LockKey.empty() || Token.empty() || SnapshotKey.empty()) return false;
+#ifdef USE_POCO_REDIS
+    static constexpr const char *PUBLISH_IF_OWNED_LUA =
+        "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end\n"
+        "redis.call('SET', KEYS[2], ARGV[2])\n"
+        "return 1\n";
+    bool ok = false;
+    Impl_->Execute("PUBLISH_IF_OWNED", SnapshotKey, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array EvalCmd;
+            EvalCmd << "EVAL" << PUBLISH_IF_OWNED_LUA << "2"
+                    << LockKey << SnapshotKey << Token << SnapshotValue;
+            ok = (client.execute<Poco::Int64>(EvalCmd) == 1);
+        });
+    return ok;
+#else
+    (void)SnapshotValue;
+    return false;
+#endif
+}
+
+bool RedisCache::ReleaseLockIfOwned(const std::string &LockKey, const std::string &Token) {
+    if (LockKey.empty() || Token.empty()) return false;
+#ifdef USE_POCO_REDIS
+    static constexpr const char *RELEASE_IF_OWNED_LUA =
+        "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end\n"
+        "return redis.call('DEL', KEYS[1])\n";
+    bool released = false;
+    Impl_->Execute("RELEASE_LOCK", LockKey, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array EvalCmd;
+            EvalCmd << "EVAL" << RELEASE_IF_OWNED_LUA << "1"
+                    << LockKey << Token;
+            released = (client.execute<Poco::Int64>(EvalCmd) == 1);
+        });
+    return released;
+#else
+    return false;
+#endif
+}
+
 // Returns true if Redis connection is healthy and not in reconnect backoff.
 bool RedisCache::IsRedisHealthy() const noexcept {
     return RedisHealthy_.load(std::memory_order_relaxed);

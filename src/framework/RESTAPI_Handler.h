@@ -431,14 +431,27 @@ namespace OpenWifi {
 			Poco::JSON::Stringifier::stringify(ErrorObject, Answer);
 		}
 
-		inline void InternalError(const OpenWifi::RESTAPI::Errors::msg &E) {
-			PrepareResponse(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
+		inline void SendErrorResponse(Poco::Net::HTTPResponse::HTTPStatus Status, int ErrorCode,
+									  const OpenWifi::RESTAPI::Errors::msg &E,
+									  const std::string &Extra = "") {
+			PrepareResponse(Status);
 			Poco::JSON::Object ErrorObject;
-			ErrorObject.set("ErrorCode", 500);
+			ErrorObject.set("ErrorCode", ErrorCode);
 			ErrorObject.set("ErrorDetails", Request->getMethod());
-			ErrorObject.set("ErrorDescription", fmt::format("{}: {}", E.err_num, E.err_txt));
+			ErrorObject.set("ErrorDescription",
+							Extra.empty() ? fmt::format("{}: {}", E.err_num, E.err_txt)
+										  : fmt::format("{}: {} ({})", E.err_num, E.err_txt, Extra));
 			std::ostream &Answer = Response->send();
 			Poco::JSON::Stringifier::stringify(ErrorObject, Answer);
+		}
+
+		inline void InternalError(const OpenWifi::RESTAPI::Errors::msg &E) {
+			SendErrorResponse(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR, 500, E);
+		}
+
+		inline void ServiceUnavailable(const OpenWifi::RESTAPI::Errors::msg &E,
+									   const std::string &Extra = "") {
+			SendErrorResponse(Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE, 503, E, Extra);
 		}
 
 		inline void UnAuthorized(const OpenWifi::RESTAPI::Errors::msg &E,

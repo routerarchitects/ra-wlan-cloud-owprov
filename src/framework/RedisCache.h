@@ -127,6 +127,26 @@ class RedisCache {
     /// Thread-safe; safe to call from multiple OWPROV instances sharing the same Redis.
     bool Invalidate(const std::string &Key, const std::string &CommittedVersion);
 
+    /// Result of attempting to acquire a short-lived Redis lease lock.
+    enum class LockResult {
+        Acquired,   ///< Lock acquired by caller.
+        Busy,       ///< Redis is reachable, but another holder currently owns the lock.
+        Unavailable ///< Redis is disabled, offline, in backoff, or failed.
+    };
+
+    /// Direct raw string read for non-versioned shared snapshots (e.g. device types).
+    [[nodiscard]] std::optional<std::string> GetRaw(const std::string &Key);
+
+    /// Acquire a short-lived Redis lease lock using SET NX PX.
+    LockResult AcquireLock(const std::string &LockKey, const std::string &Token, int TtlMs);
+
+    /// Atomically publish SnapshotValue to SnapshotKey only if LockKey still holds Token.
+    bool PublishIfLockOwned(const std::string &LockKey, const std::string &Token,
+                            const std::string &SnapshotKey, const std::string &SnapshotValue);
+
+    /// Atomically delete LockKey only if it still holds Token.
+    bool ReleaseLockIfOwned(const std::string &LockKey, const std::string &Token);
+
     /// Returns the total number of Invalidate() calls that failed to contact Redis since startup.
     /// Exposes the owprov_redis_invalidation_failures_total metric.
     [[nodiscard]] uint64_t InvalidationFailures() const noexcept {

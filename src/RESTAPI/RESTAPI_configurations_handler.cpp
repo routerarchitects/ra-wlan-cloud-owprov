@@ -139,9 +139,11 @@ namespace OpenWifi {
 		}
 
 		NewObject.inUse.clear();
-		if (NewObject.deviceTypes.empty() ||
-			!DeviceTypeCache()->AreAcceptableDeviceTypes(NewObject.deviceTypes, true)) {
+		if (NewObject.deviceTypes.empty()) {
 			return BadRequest(RESTAPI::Errors::InvalidDeviceTypes);
+		}
+		if (!ValidateDeviceTypeResult(*this, DeviceTypeCache()->AreAcceptableDeviceTypes(NewObject.deviceTypes, true))) {
+			return;
 		}
 
 		std::vector<std::string> Errors;
@@ -207,8 +209,8 @@ namespace OpenWifi {
 		}
 
 		if (!NewObject.deviceTypes.empty() &&
-			!DeviceTypeCache()->AreAcceptableDeviceTypes(NewObject.deviceTypes, true)) {
-			return BadRequest(RESTAPI::Errors::InvalidDeviceTypes);
+			!ValidateDeviceTypeResult(*this, DeviceTypeCache()->AreAcceptableDeviceTypes(NewObject.deviceTypes, true))) {
+			return;
 		}
 
 		if (!NewObject.deviceTypes.empty())
