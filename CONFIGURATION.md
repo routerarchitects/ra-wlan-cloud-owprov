@@ -109,6 +109,20 @@ Leave this as `relaxed` for now for devices.
 #### openwifi.internal.host.0.key.password
 If you key file uses a password, please enter it here.
 
+#### Internal service API key
+
+OWPROV generates a private service API key at startup and publishes it through
+service discovery. For callers configured with a static key, set
+`OWPROV_INTERNAL_SYSTEM_KEY` to a strong secret in the OWPROV environment and
+configure the caller with the same value. The key remains stable until restart.
+The previous key derived from the public endpoint must be replaced in static
+caller configurations.
+
+Send the key as `X-API-KEY` and the caller's name as `X-INTERNAL-NAME` to the
+private listener. A request that authenticates with this pair receives
+`SYSTEM` privileges. A request with `Authorization` is authenticated as its
+bearer user. Protect the private listener and service-discovery credentials.
+
 ### Microservice information
 These are different Microservie parameters. Following is a brief explanation.
 ```properties

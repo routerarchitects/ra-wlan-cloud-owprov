@@ -4,6 +4,7 @@
 //
 #include <algorithm>
 #include <cctype>
+#include <openssl/crypto.h>
 
 #include "Poco/AsyncChannel.h"
 #include "Poco/ConsoleChannel.h"
@@ -18,6 +19,7 @@
 #include "Poco/NullChannel.h"
 #include "Poco/PatternFormatter.h"
 #include "Poco/SplitterChannel.h"
+#include "Poco/UUIDGenerator.h"
 
 #include "framework/ALBserver.h"
 #include "framework/AuthClient.h"
@@ -291,7 +293,13 @@ namespace OpenWifi {
 		MyPrivateEndPoint_ = ConfigGetString("openwifi.system.uri.private");
 		MyPublicEndPoint_ = ConfigGetString("openwifi.system.uri.public");
 		UIURI_ = ConfigGetString("openwifi.system.uri.ui");
-		MyHash_ = Utils::ComputeHash(MyPublicEndPoint_);
+		// Keep the advertised credential stable across configuration reloads.
+		if (MyHash_.empty()) {
+			MyHash_ = Poco::Environment::get("OWPROV_INTERNAL_SYSTEM_KEY", "");
+			if (MyHash_.empty()) {
+				MyHash_ = Poco::UUIDGenerator::defaultGenerator().createRandom().toString();
+			}
+		}
 
 		InitializeInstanceIdentityFromConfig();
 	}
@@ -1127,7 +1135,8 @@ namespace OpenWifi {
 	[[nodiscard]] bool MicroService::IsValidAPIKEY(const Poco::Net::HTTPServerRequest &Request) {
 		try {
 			auto APIKEY = Request.get("X-API-KEY");
-			return APIKEY == MyHash_;
+			return !MyHash_.empty() && APIKEY.size() == MyHash_.size() &&
+				   CRYPTO_memcmp(APIKEY.data(), MyHash_.data(), MyHash_.size()) == 0;
 		} catch (const Poco::Exception &E) {
 			Logger_.log(E);
 		}

@@ -606,13 +606,13 @@ namespace OpenWifi {
 			return true;
 		}
 
-		inline bool IsInternalServiceAuthenticated() const {
-			return Internal_ && InternalServiceAuthenticated_;
+		[[nodiscard]] bool IsInternalServiceOnly() const {
+			return Internal_ && InternalServiceAuthenticated_ &&
+				   UserInfo_.userinfo.userRole == SecurityObjects::SYSTEM;
 		}
 
-		inline bool IsInternalServiceOnly() const {
-			return Internal_ && InternalServiceAuthenticated_ && UserInfo_.userinfo.id.empty() && Request != nullptr &&
-				   !Request->has("Authorization");
+		[[nodiscard]] bool HasRootPrivileges() const {
+			return UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly();
 		}
 
 		[[nodiscard]] inline bool IsSubscriber() const {
@@ -874,24 +874,8 @@ namespace OpenWifi {
 											 bool Sub) {
 		if (Internal_) {
 			const auto InternalName = Request->get("X-INTERNAL-NAME", "");
-			const auto ApiKey = Request->get("X-API-KEY", "");
-			auto Allowed = !InternalName.empty() && !ApiKey.empty() &&
-						   MicroServiceIsValidAPIKEY(*Request);
-			if (!Allowed) {
-				Contacted = true;
-				if (Server_.LogBadTokens(false)) {
-					poco_debug(Logger_,
-							   fmt::format("I-REQ-DENIED({}): TID={} Method={} Path={}",
-										   Utils::FormatIPv6(Request->clientAddress().toString()),
-										   TransactionId_, Request->getMethod(),
-										   Request->getURI()));
-				}
-				return false;
-			}
-			InternalServiceAuthenticated_ = true;
-
 			if (Request->has("Authorization")) {
-				// Validate forwarded Bearer token so UserInfo_ and RBAC match the caller.
+				// A supplied Authorization header selects user authentication.
 				if (!ValidateBearerToken(Expired, Contacted, Sub)) {
 					if (Server_.LogBadTokens(true)) {
 						poco_debug(
@@ -917,6 +901,20 @@ namespace OpenWifi {
 			}
 
 			Contacted = true;
+			if (InternalName.empty() || Request->get("X-API-KEY", "").empty() ||
+				!MicroServiceIsValidAPIKEY(*Request)) {
+				if (Server_.LogBadTokens(false)) {
+					poco_debug(Logger_,
+							   fmt::format("I-REQ-DENIED({}): TID={} Method={} Path={}",
+										   Utils::FormatIPv6(Request->clientAddress().toString()),
+										   TransactionId_, Request->getMethod(),
+										   Request->getURI()));
+				}
+				return false;
+			}
+			InternalServiceAuthenticated_ = true;
+			UserInfo_.userinfo.userRole = SecurityObjects::SYSTEM;
+
 			REST_Requester_ = InternalName;
 			if (Server_.LogIt(Request->getMethod(), true)) {
 				poco_debug(Logger_,

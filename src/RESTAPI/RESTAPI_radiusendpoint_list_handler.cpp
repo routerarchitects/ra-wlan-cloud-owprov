@@ -26,7 +26,7 @@ namespace OpenWifi {
     }
 
     void RESTAPI_radiusendpoint_list_handler::DoPut() {
-        if( UserInfo_.userinfo.userRole!=SecurityObjects::ROOT &&
+        if( !HasRootPrivileges() &&
             UserInfo_.userinfo.userRole!=SecurityObjects::ADMIN) {
             return BadRequest(RESTAPI::Errors::ACCESS_DENIED);
         }

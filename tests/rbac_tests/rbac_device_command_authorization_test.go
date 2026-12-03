@@ -470,49 +470,35 @@ func TestDeviceCommandAuthorization(t *testing.T) {
 		}
 	})
 
-	// 8. Internal endpoint strictly requires X-INTERNAL-NAME and valid X-API-KEY (no Bearer fallback)
-	t.Run("Internal endpoint rejects Bearer token without valid X-INTERNAL-NAME and X-API-KEY", func(t *testing.T) {
+	t.Run("Private bearer has priority over service credentials", func(t *testing.T) {
 		internalBaseURL := getEnvOrDefault("OWPROV_INTERNAL_URL", strings.Replace(baseURL, ":16005", ":17005", 1))
 		if internalBaseURL == baseURL {
-			t.Skip("Skipping internal endpoint check: could not derive internal URL from OWPROV_URL")
+			t.Skip("Set OWPROV_INTERNAL_URL to test private auth")
 		}
 
-		payload := map[string]interface{}{
-			"serialNumber": entADeviceSerial,
-			"action":       "REBOOT",
-		}
-
-		s, b, err := doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand", map[string]string{
-			"Authorization": rootToken,
-		}, payload)
-		if err != nil {
-			t.Skipf("Internal endpoint %s unreachable in this environment: %v", internalBaseURL, err)
-		}
-		if s != http.StatusUnauthorized && s != http.StatusForbidden {
-			t.Fatalf("Expected 401/403 on internal endpoint without X-INTERNAL-NAME and X-API-KEY, got %d body=%s", s, string(b))
-		}
-
-		s, b, err = doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand", map[string]string{
-			"Authorization":   rootToken,
-			"X-INTERNAL-NAME": "owgw-test",
-			"X-API-KEY":       "invalid-service-key",
-		}, payload)
-		if err != nil {
-			t.Fatalf("Request with invalid service key failed unexpectedly: %v", err)
-		}
-		if s != http.StatusUnauthorized && s != http.StatusForbidden {
-			t.Fatalf("Expected 401/403 on internal endpoint with invalid X-API-KEY, got %d body=%s", s, string(b))
-		}
-
-		s, b, err = doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand", map[string]string{
-			"Authorization": rootToken,
-			"X-API-KEY":     "invalid-service-key",
-		}, payload)
-		if err != nil {
-			t.Fatalf("Request missing X-INTERNAL-NAME failed unexpectedly: %v", err)
-		}
-		if s != http.StatusUnauthorized && s != http.StatusForbidden {
-			t.Fatalf("Expected 401/403 on internal endpoint without X-INTERNAL-NAME, got %d body=%s", s, string(b))
+		for _, tc := range []struct{ name, key, internalName string }{
+			{"bearer only", "", ""},
+			{"invalid service key", "invalid-service-key", "owgw-test"},
+			{"missing internal name", "invalid-service-key", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				headers := map[string]string{"Authorization": rootToken}
+				if tc.key != "" {
+					headers["X-API-KEY"] = tc.key
+				}
+				if tc.internalName != "" {
+					headers["X-INTERNAL-NAME"] = tc.internalName
+				}
+				status, body, err := doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand", headers,
+					map[string]interface{}{"serialNumber": entADeviceSerial, "action": "REBOOT"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var decision authzResp
+				if err := json.Unmarshal(body, &decision); err != nil || status != http.StatusOK || !decision.Allowed {
+					t.Fatalf("Expected allowed root decision, got %d body=%s", status, body)
+				}
+			})
 		}
 	})
 
@@ -562,8 +548,42 @@ func TestDeviceCommandAuthorization(t *testing.T) {
 			})
 		}
 
+		t.Run("Private SYSTEM can authorize a device command", func(t *testing.T) {
+			status, body, err := doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand",
+				map[string]string{"X-INTERNAL-NAME": serviceName, "X-API-KEY": serviceKey},
+				map[string]interface{}{"serialNumber": entADeviceSerial, "action": "REBOOT"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decision authzResp
+			if err := json.Unmarshal(body, &decision); err != nil || status != http.StatusOK ||
+				!decision.Allowed || decision.Reason != "ALLOWED" || decision.UserID != "" {
+				t.Fatalf("Expected allowed service decision, got %d body=%s", status, body)
+			}
+		})
+
+		for _, tc := range []struct {
+			name, url, key, internalName string
+		}{
+			{"private request with wrong key", internalBaseURL, "invalid-service-key", serviceName},
+			{"private request with missing name", internalBaseURL, serviceKey, ""},
+			{"public request with service credentials", baseURL, serviceKey, serviceName},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				status, body, err := doRequestWithHeaders(http.MethodPost, tc.url+"/authorization/deviceCommand",
+					map[string]string{"X-INTERNAL-NAME": tc.internalName, "X-API-KEY": tc.key},
+					map[string]interface{}{"serialNumber": entADeviceSerial, "action": "REBOOT"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if status != http.StatusUnauthorized && status != http.StatusForbidden {
+					t.Fatalf("Expected 401/403, got %d body=%s", status, body)
+				}
+			})
+		}
+
 		for _, tc := range []struct{ name, token string }{
-			{"Device command requires a delegated user", ""},
+			{"Malformed authorization rejected despite valid service key", "Basic invalid-devicecmd-token"},
 			{"Invalid delegated token rejected despite valid service key", "Bearer invalid-devicecmd-token"},
 			{"Expired delegated token rejected despite valid service key", "Bearer expired-devicecmd-token"},
 		} {

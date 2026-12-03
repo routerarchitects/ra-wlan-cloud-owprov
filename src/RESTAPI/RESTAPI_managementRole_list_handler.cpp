@@ -42,7 +42,7 @@ namespace OpenWifi {
 			}
 		}
 
-		bool isRoot = (UserInfo_.userinfo.userRole == SecurityObjects::ROOT);
+		bool isRoot = (HasRootPrivileges());
 		std::set<std::string> AllowedEntities;
 		std::set<std::string> AllowedVenues;
 		std::set<std::string> DeniedVenues;

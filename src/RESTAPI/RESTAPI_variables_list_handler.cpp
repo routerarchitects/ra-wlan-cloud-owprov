@@ -12,10 +12,10 @@
 namespace OpenWifi {
 
 	void RESTAPI_variables_list_handler::DoGet() {
-		bool isRoot = (UserInfo_.userinfo.userRole == SecurityObjects::ROOT);
+		bool isRoot = (HasRootPrivileges());
 
 		// 1. Root users and pure internal service-to-service requests bypass scoping
-		if (isRoot || IsInternalServiceOnly()) {
+		if (isRoot) {
 			return ListHandler<VariablesDB>("variableBlocks", DB_, *this);
 		}
 

@@ -25,7 +25,7 @@ namespace OpenWifi {
 			return NotFound();
 		}
 
-		bool IsRoot = (UserInfo_.userinfo.userRole == SecurityObjects::ROOT);
+		bool IsRoot = (HasRootPrivileges());
 		bool AllOperatorsAllowed = IsRoot;
 		std::set<std::string> AllowedOperatorIds;
 
@@ -205,7 +205,7 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 		}
 
-		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT) {
+		if (!HasRootPrivileges()) {
 			if (!IsScopeAuthorized(EntityDB::RootUUID(), "", "operator", Poco::Net::HTTPRequest::HTTP_POST) ||
 				!IsScopeAuthorized(EntityDB::RootUUID(), "", "entity", Poco::Net::HTTPRequest::HTTP_POST)) {
 				return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);

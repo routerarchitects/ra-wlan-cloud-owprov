@@ -63,7 +63,7 @@ namespace OpenWifi {
 			return false;
 		}
 
-		return UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly() ||
+		return HasRootPrivileges() ||
 			   IsScopeAuthorized(Contact.entity, "", "contact",
 							 Poco::Net::HTTPRequest::HTTP_GET);
 	}
@@ -102,7 +102,7 @@ namespace OpenWifi {
 			return false;
 		}
 
-		return UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly() ||
+		return HasRootPrivileges() ||
 			   IsScopeAuthorized(TargetVenue.entity, AuthorizationVenue, "location",
 							 Poco::Net::HTTPRequest::HTTP_GET);
 	}
