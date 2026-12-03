@@ -31,7 +31,8 @@ namespace OpenWifi {
 
 		if (!QB_.Select.empty()) {
 			std::vector<ProvObjects::SubscriberDevice> AuthorizedDevices;
-			const bool Privileged = HasRootPrivileges();
+			const bool Privileged = UserInfo_.userinfo.userRole == SecurityObjects::ROOT ||
+								IsInternalServiceOnly();
 
 			// A non-ROOT collection selection without a resolvable Operator scope must
 			// fail closed. RoleIsAuthorized normally rejects it before DoGet(), but keep

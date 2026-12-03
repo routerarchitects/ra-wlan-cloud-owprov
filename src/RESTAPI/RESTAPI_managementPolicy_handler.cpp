@@ -52,7 +52,7 @@ namespace OpenWifi {
 	}
 
 	void RESTAPI_managementPolicy_handler::DoDelete() {
-		if (!HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
 			return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 		}
 
@@ -81,7 +81,7 @@ namespace OpenWifi {
 	}
 
 	void RESTAPI_managementPolicy_handler::DoPost() {
-		if (!HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
 			return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 		}
 
@@ -131,7 +131,7 @@ namespace OpenWifi {
 	}
 
 	void RESTAPI_managementPolicy_handler::DoPut() {
-		if (!HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
 			return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 		}
 

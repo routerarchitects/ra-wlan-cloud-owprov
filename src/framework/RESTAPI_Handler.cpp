@@ -15,7 +15,8 @@ namespace OpenWifi {
 								  std::string &Reason) {
 		// === Principal Classification Gate (subscriber_rbac.md sec 4.1) ===
 
-		if (HasRootPrivileges()) {
+		// Track 1: Pure service-to-service calls without delegated user credentials bypass user RBAC
+		if (IsInternalServiceOnly()) {
 			return true;
 		}
 
@@ -40,6 +41,12 @@ namespace OpenWifi {
 			return false;
 		}
 
+		// Track 3: Administrative users (ROOT, ADMIN, CSR, etc.) -- existing logic below.
+		// 1. Bypass check only if user is root
+		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT) {
+			return true;
+		}
+
 		// 2. Map path to resource
 		std::string Resource = GetResourceName(Path);
 		if (Resource.empty()) {
@@ -60,7 +67,7 @@ namespace OpenWifi {
 			ParsedBody_ && ParsedBody_->has("userRole")) {
 			const auto RequestedUserRole = ParsedBody_->get("userRole").toString();
 			if (Poco::icompare(RequestedUserRole, "root") == 0 &&
-				!HasRootPrivileges()) {
+				UserInfo_.userinfo.userRole != SecurityObjects::ROOT) {
 				Reason = "Only root may assign the root user role.";
 				Logger_.information(fmt::format("AUTH_DEBUG: Denied - Non-root trying to assign root role"));
 				return false;
@@ -213,7 +220,7 @@ namespace OpenWifi {
 										   const std::string &Resource,
 										   const std::string &Method,
 										   std::string *Reason) {
-		if (HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly()) {
 			return true;
 		}
 
@@ -1117,7 +1124,7 @@ namespace OpenWifi {
 											   const std::string &CreatedVenueId,
 											   const std::string &ParentEntityId,
 											   const std::string &ParentVenueId) {
-		if (HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly()) {
 			return true;
 		}
 

@@ -495,7 +495,7 @@ namespace OpenWifi {
 			return true;
 		}
 		venueId = venue.info.id;
-		if (HasRootPrivileges() ||
+		if (IsInternalServiceOnly() || UserInfo_.userinfo.userRole == SecurityObjects::ROOT ||
 			(inventory.venue == venueId && inventory.entity.empty())) {
 			return true;
 		}
@@ -545,7 +545,7 @@ namespace OpenWifi {
 
 	bool RESTAPI_sub_devices_handler::InventoryPlacementMatches(
 		const ProvObjects::InventoryTag &expected, const ProvObjects::InventoryTag &locked) const {
-		return HasRootPrivileges() ||
+		return IsInternalServiceOnly() || UserInfo_.userinfo.userRole == SecurityObjects::ROOT ||
 			(expected.info.id == locked.info.id && expected.venue == locked.venue &&
 			 expected.entity == locked.entity && expected.subscriber == locked.subscriber);
 	}

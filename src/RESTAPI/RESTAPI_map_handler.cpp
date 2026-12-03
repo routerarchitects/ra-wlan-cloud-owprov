@@ -34,7 +34,7 @@ namespace OpenWifi {
 			return NotFound();
 		}
 
-		if (!HasRootPrivileges() &&
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly() &&
 			UserInfo_.userinfo.userRole != SecurityObjects::ADMIN &&
 			UserInfo_.userinfo.id != Existing.creator) {
 			return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
@@ -121,13 +121,13 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::NameMustBeSet);
 		}
 
-		if (!HasRootPrivileges() &&
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly() &&
 			UserInfo_.userinfo.userRole != SecurityObjects::ADMIN &&
 			UserInfo_.userinfo.id != Existing.creator) {
 			return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 		}
 
-		if (HasRootPrivileges() ||
+		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly() ||
 			UserInfo_.userinfo.userRole == SecurityObjects::ADMIN) {
 
 		} else if (Existing.creator != UserInfo_.userinfo.id) {

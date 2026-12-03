@@ -15,6 +15,7 @@ namespace OpenWifi {
 
 	static bool ValidateAssignableUser(RESTAPIHandler *handler,
 									   const std::string &requesterUserId,
+									   SecurityObjects::USER_ROLE requesterRole,
 									   const std::string &targetUserId,
 									   std::string &ErrorDescription) {
 		SecurityObjects::UserInfo TargetUser;
@@ -23,7 +24,7 @@ namespace OpenWifi {
 			return false;
 		}
 
-		if (!handler->HasRootPrivileges()) {
+		if (requesterRole != SecurityObjects::ROOT && !handler->IsInternalServiceOnly()) {
 			if (TargetUser.id == requesterUserId || TargetUser.createdBy != requesterUserId) {
 				ErrorDescription = "You are not authorized to assign or modify roles for users you did not create.";
 				return false;
@@ -74,10 +75,10 @@ namespace OpenWifi {
 			return NotFound();
 		}
 
-		if (!HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
 			for (const auto &userId : Existing.users) {
 				std::string UserValidationError;
-				if (!ValidateAssignableUser(this, UserInfo_.userinfo.id, userId, UserValidationError)) {
+				if (!ValidateAssignableUser(this, UserInfo_.userinfo.id, UserInfo_.userinfo.userRole, userId, UserValidationError)) {
 					return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters, UserValidationError);
 				}
 			}
@@ -310,7 +311,7 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::VenueMustExist);
 		}
 
-		if (!HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
 			std::string PrivilegeError;
 			if (!RequesterHasEqualOrStrongerPermission(UserInfo_.userinfo.id, NewObject.entity, NewObject.venue, TargetPolicy, PrivilegeError)) {
 				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters, PrivilegeError);
@@ -322,7 +323,7 @@ namespace OpenWifi {
 		}
 		std::string UserId = NewObject.users[0];
 		std::string UserValidationError;
-		if (!ValidateAssignableUser(this, UserInfo_.userinfo.id, UserId, UserValidationError)) {
+		if (!ValidateAssignableUser(this, UserInfo_.userinfo.id, UserInfo_.userinfo.userRole, UserId, UserValidationError)) {
 			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters, UserValidationError);
 		}
 
@@ -368,10 +369,10 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::NameMustBeSet);
 		}
 
-		if (!HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
 			for (const auto &userId : Existing.users) {
 				std::string UserValidationError;
-				if (!ValidateAssignableUser(this, UserInfo_.userinfo.id, userId, UserValidationError)) {
+				if (!ValidateAssignableUser(this, UserInfo_.userinfo.id, UserInfo_.userinfo.userRole, userId, UserValidationError)) {
 					return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters, UserValidationError);
 				}
 			}
@@ -417,7 +418,7 @@ namespace OpenWifi {
 		if (!StorageService()->PolicyDB().GetRecord("id", EffectivePolicyUUID, TargetPolicy)) {
 			return BadRequest(RESTAPI::Errors::UnknownManagementPolicyUUID);
 		}
-		if (!HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
 			std::string PrivilegeError;
 			if (!RequesterHasEqualOrStrongerPermission(UserInfo_.userinfo.id, EffectiveEntity, EffectiveVenue, TargetPolicy, PrivilegeError)) {
 				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters, PrivilegeError);

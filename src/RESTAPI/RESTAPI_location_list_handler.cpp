@@ -11,7 +11,7 @@
 namespace OpenWifi {
 
 	void RESTAPI_location_list_handler::DoGet() {
-		if (HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly()) {
 			return ListHandler<LocationDB>("locations", DB_, *this);
 		}
 

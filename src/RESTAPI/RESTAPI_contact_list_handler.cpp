@@ -10,7 +10,7 @@
 
 namespace OpenWifi {
 	void RESTAPI_contact_list_handler::DoGet() {
-		if (HasRootPrivileges()) {
+		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly()) {
 			return ListHandler<ContactDB>("contacts", DB_, *this);
 		}
 

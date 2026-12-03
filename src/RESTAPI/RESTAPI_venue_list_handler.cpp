@@ -30,7 +30,7 @@ namespace OpenWifi {
 			return ReturnObject("venues", Venues);
 		}
 
-		bool isRoot = (HasRootPrivileges());
+		bool isRoot = (UserInfo_.userinfo.userRole == SecurityObjects::ROOT);
 		std::string CanonicalVenue;
 		bool VenueParameterSeen = false;
 		bool HasLocationsForVenue = false;
@@ -54,7 +54,7 @@ namespace OpenWifi {
 			}
 
 			const auto EntityId = Venue.entity.empty() ? FindParentEntity(Venue) : Venue.entity;
-			if (!isRoot) {
+			if (!isRoot && !IsInternalServiceOnly()) {
 				std::string Reason;
 				if (!IsScopeAuthorized(EntityId, LocationsForVenue, "venue",
 									   Poco::Net::HTTPRequest::HTTP_GET, &Reason) ||
@@ -91,7 +91,7 @@ namespace OpenWifi {
 			return ReturnObject(Answer);
 		}
 
-		if (isRoot) {
+		if (isRoot || IsInternalServiceOnly()) {
 			auto RRMvendor = GetParameter("RRMvendor","");
 			std::string Where;
 			if (!RRMvendor.empty()) {

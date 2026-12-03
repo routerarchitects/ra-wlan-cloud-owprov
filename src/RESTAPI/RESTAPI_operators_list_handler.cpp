@@ -7,7 +7,7 @@
 
 namespace OpenWifi {
 	void RESTAPI_operators_list_handler::DoGet() {
-		bool IsRoot = (HasRootPrivileges());
+		bool IsRoot = UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly();
 
 		std::set<std::string> AllowedOperatorIds;
 		bool AllOperatorsAllowed = IsRoot;
