@@ -41,6 +41,7 @@ namespace OpenWifi {
 		static constexpr const char *REDIS_KEY = "owprov:device-types";
 		static constexpr const char *REDIS_LOCK_KEY = "owprov:device-types:refresh-lock";
 		static constexpr int LOCK_TTL_MS = 30000;
+		static constexpr int TIMER_POLL_INTERVAL_MS = 60 * 1000;
 		static constexpr int64_t REFRESH_INTERVAL_SEC = 3600;
 
 		inline static auto instance() {
@@ -52,8 +53,8 @@ namespace OpenWifi {
 			Redis_ = std::make_unique<RedisCache>(MakeRedisCacheConfig(), Logger());
 			Running_.store(true, std::memory_order_release);
 			TimerCallback_ = std::make_unique<Poco::TimerCallback<DeviceTypeCache>>(*this, &DeviceTypeCache::onTimer);
-			Timer_.setStartInterval(60 * 1000);				// first run in 60 seconds
-			Timer_.setPeriodicInterval(1 * 60 * 60 * 1000); // 1 hour
+			Timer_.setStartInterval(TIMER_POLL_INTERVAL_MS);	   // first run in 60 seconds
+			Timer_.setPeriodicInterval(TIMER_POLL_INTERVAL_MS); // poll freshness every 60 seconds
 			Timer_.start(*TimerCallback_);
 			return 0;
 		}
@@ -235,6 +236,11 @@ namespace OpenWifi {
 		}
 
 		inline bool UpdateDeviceTypes() {
+			const auto nowSec = static_cast<int64_t>(Utils::Now());
+			if (auto existing = ReadSnapshotFromRedis(false);
+				existing && IsSnapshotFresh(*existing, nowSec)) {
+				return true;
+			}
 			return RefreshWithLock(false).has_value();
 		}
 

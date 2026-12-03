@@ -462,6 +462,54 @@ void test_owfms_failure_and_malformed_preserve_valid_snapshot(int redisPort) {
     std::cout << "  PASS: test_owfms_failure_and_malformed_preserve_valid_snapshot" << std::endl;
 }
 
+void test_timer_poll_refreshes_promptly_after_freshness_threshold(int redisPort) {
+    std::cout << "[Test] test_timer_poll_refreshes_promptly_after_freshness_threshold..." << std::endl;
+    TEST_ASSERT(DeviceTypeCache::TIMER_POLL_INTERVAL_MS == 60 * 1000,
+                "Periodic timer poll interval must be 60 seconds");
+    TEST_ASSERT(DeviceTypeCache::REFRESH_INTERVAL_SEC == 3600,
+                "Freshness threshold must remain 3600 seconds");
+
+    CleanupDeviceTypeKeys(redisPort);
+    ConfigureTestRedis(true, redisPort);
+    DeviceTypeCache()->Start();
+
+    // Seed safely below the 3600s freshness threshold (3595s old) to avoid second-boundary flakiness.
+    RedisCache seeder(MakeRedisCacheConfig(), Poco::Logger::get("threshold-seeder"));
+    TEST_ASSERT(seeder.AcquireLock(DeviceTypeCache::REDIS_LOCK_KEY, "seed-tok", 30000) ==
+                    RedisCache::LockResult::Acquired,
+                "Seeder must acquire lock");
+    const int64_t justUnderThreshold =
+        static_cast<int64_t>(Utils::Now()) - (DeviceTypeCache::REFRESH_INTERVAL_SEC - 5);
+    const std::string seedPayload = fmt::format(
+        R"({{"deviceTypes":["just_under_ap"],"lastSuccessfulRefresh":{}}})", justUnderThreshold);
+    TEST_ASSERT(seeder.PublishIfLockOwned(DeviceTypeCache::REDIS_LOCK_KEY, "seed-tok",
+                                          DeviceTypeCache::REDIS_KEY, seedPayload),
+                "Seeder must publish snapshot");
+    TEST_ASSERT(seeder.ReleaseLockIfOwned(DeviceTypeCache::REDIS_LOCK_KEY, "seed-tok"),
+                "Seeder must release lock");
+
+    g_MockOwfms.Reset(Poco::Net::HTTPResponse::HTTP_OK, R"({"deviceTypes":["refreshed_ap"]})");
+    Poco::Timer dummyTimer(0, 0);
+
+    // Poll 1: snapshot is ~3595s old (< 3600s) -> skipped without calling OWFMS
+    DeviceTypeCache()->onTimer(dummyTimer);
+    TEST_ASSERT(g_MockOwfms.callCount.load() == 0,
+                "Poll below freshness threshold must skip OWFMS");
+    TEST_ASSERT(DeviceTypeCache()->IsAcceptableDeviceType("just_under_ap") == ValidationResult::Valid,
+                "Existing snapshot must remain active while still fresh");
+
+    // Allow enough margin to cross the 3600s freshness threshold, then poll again.
+    std::this_thread::sleep_for(std::chrono::seconds(6));
+    DeviceTypeCache()->onTimer(dummyTimer);
+    TEST_ASSERT(g_MockOwfms.callCount.load() == 1,
+                "Next eligible poll after crossing threshold must refresh from OWFMS");
+    TEST_ASSERT(DeviceTypeCache()->IsAcceptableDeviceType("refreshed_ap") == ValidationResult::Valid,
+                "Snapshot must be updated after threshold refresh");
+
+    DeviceTypeCache()->Stop();
+    std::cout << "  PASS: test_timer_poll_refreshes_promptly_after_freshness_threshold" << std::endl;
+}
+
 void test_lease_loss_cannot_publish_or_use_private_data(int redisPort) {
     std::cout << "[Test] test_lease_loss_cannot_publish_or_use_private_data..." << std::endl;
     CleanupDeviceTypeKeys(redisPort);
@@ -536,6 +584,7 @@ int main() {
         test_concurrent_refresh_and_fresh_snapshot_skip(redisPort);
         test_bootstrap_contention_returns_unavailable_without_owfms(redisPort);
         test_owfms_failure_and_malformed_preserve_valid_snapshot(redisPort);
+        test_timer_poll_refreshes_promptly_after_freshness_threshold(redisPort);
         test_lease_loss_cannot_publish_or_use_private_data(redisPort);
         test_redis_unavailable_fallback_when_port_unreachable();
         CleanupDeviceTypeKeys(redisPort);
