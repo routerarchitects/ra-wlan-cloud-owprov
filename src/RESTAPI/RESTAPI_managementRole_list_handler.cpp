@@ -42,13 +42,13 @@ namespace OpenWifi {
 			}
 		}
 
-		bool isRoot = UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly();
+		const bool hasRootPrivileges = HasRootPrivileges();
 		std::set<std::string> AllowedEntities;
 		std::set<std::string> AllowedVenues;
 		std::set<std::string> DeniedVenues;
 		std::vector<ProvObjects::ManagementRole> RequesterRoles;
 
-		if (!isRoot) {
+		if (!hasRootPrivileges) {
 			auto policyAllowsGet = [&](const ProvObjects::ManagementRole &role) -> bool {
 				ProvObjects::ManagementPolicy Policy;
 				if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
@@ -102,7 +102,7 @@ namespace OpenWifi {
 					continue;
 				}
 
-				if (!isRoot) {
+				if (!hasRootPrivileges) {
 					bool isOwnRole = (std::find(role.users.begin(), role.users.end(), UserInfo_.userinfo.id) != role.users.end());
 					if (!isOwnRole) {
 						if (!role.venue.empty() && DeniedVenues.count(role.venue)) {
@@ -130,7 +130,7 @@ namespace OpenWifi {
 			return MakeJSONObjectArray("roles", Roles, *this);
 		}
 
-		if (!isRoot) {
+		if (!hasRootPrivileges) {
 			ProvObjects::ManagementRoleVec FinalRoles;
 			std::set<std::string> SeenIds;
 

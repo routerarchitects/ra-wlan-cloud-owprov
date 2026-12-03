@@ -40,9 +40,7 @@ namespace OpenWifi {
 		}
 
 		bool SerialOnly = GetBoolParameter("serialOnly");
-		bool isRoot = UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly();
-
-		if (isRoot) {
+		if (HasRootPrivileges()) {
 			std::string UUID;
 			std::string Arg, Arg2;
 

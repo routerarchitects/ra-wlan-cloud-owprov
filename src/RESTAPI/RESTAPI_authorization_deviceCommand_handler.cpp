@@ -107,7 +107,7 @@ namespace OpenWifi {
 		}
 
 		// 2. Root users and verified internal services may operate on any device.
-		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || serviceRequest) {
+		if (HasRootPrivileges()) {
 			Answer.set("allowed", true);
 			Answer.set("reason", "ALLOWED");
 			Answer.set("details", serviceRequest

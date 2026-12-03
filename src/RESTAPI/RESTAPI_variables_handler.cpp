@@ -156,8 +156,7 @@ namespace OpenWifi {
 
 		const bool isTransferring = (Existing.venue != previous_venue) || (Existing.entity != previous_entity);
 
-		if (isTransferring && UserInfo_.userinfo.userRole != SecurityObjects::ROOT &&
-			!IsInternalServiceOnly()) {
+		if (isTransferring && !HasRootPrivileges()) {
 			if (Existing.venue.empty() && Existing.entity.empty()) {
 				return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 			}

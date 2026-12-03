@@ -50,8 +50,7 @@ namespace OpenWifi {
 		}
 
 		inline void DoPut() final{
-			if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT &&
-				!IsInternalServiceOnly()) {
+			if (!HasRootPrivileges()) {
 				return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 			}
 
@@ -59,8 +58,7 @@ namespace OpenWifi {
 		};
 
 		inline void DoDelete() final{
-			if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT &&
-				!IsInternalServiceOnly()) {
+			if (!HasRootPrivileges()) {
 				return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 			}
             return BadRequest(RESTAPI::Errors::NotImplemented);

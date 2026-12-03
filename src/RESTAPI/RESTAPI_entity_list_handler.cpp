@@ -6,7 +6,7 @@
 namespace OpenWifi {
 
 	void RESTAPI_entity_list_handler::DoGet() {
-		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly()) {
+		if (HasRootPrivileges()) {
 			if (QB_.Select.empty()) {
 				if (GetBoolParameter("getTree", false)) {
 					Poco::JSON::Object FullTree;
@@ -155,7 +155,7 @@ namespace OpenWifi {
 			}
 
 			auto canReadInventoryOnVenue = [&](const std::string &vId) -> bool {
-				if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly()) return true;
+				if (HasRootPrivileges()) return true;
 				for (const auto &role : Roles) {
 					if (role.venue == vId) {
 						return policyAllowsGet(role, "inventory");
@@ -173,7 +173,7 @@ namespace OpenWifi {
 			};
 
 			auto canReadInventoryOnEntity = [&](const std::string &eId) -> bool {
-				if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly()) return true;
+				if (HasRootPrivileges()) return true;
 				for (const auto &role : Roles) {
 					if (role.entity == eId && (role.venue.empty() || role.venue == "")) {
 						return policyAllowsGet(role, "inventory");

@@ -277,7 +277,7 @@ namespace OpenWifi {
 							  "Query parameter scope (entity/venue) does not match request body.");
 		}
 
-		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
+		if (!HasRootPrivileges()) {
 			if (NewObject.venue.empty() && NewObject.entity.empty()) {
 				return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED,
 									"Entity or venue scope is required to create inventory.");
@@ -454,7 +454,7 @@ namespace OpenWifi {
 
 		// Authorization and the security service lookup use their normal sessions.
 		// The locked row below must still match the scope that was authorized.
-		if (UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly()) {
+		if (!HasRootPrivileges()) {
 			auto targetVenue = Existing.venue;
 			auto targetEntity = Existing.entity;
 			const bool hasVenue = AssignIfPresent(RawObject, "venue", targetVenue);
@@ -511,7 +511,7 @@ namespace OpenWifi {
 			return InternalError(RESTAPI::Errors::RecordNotUpdated);
 		}
 		if (!InventoryScopeMatches(before) ||
-			(UserInfo_.userinfo.userRole != SecurityObjects::ROOT && !IsInternalServiceOnly() &&
+			(!HasRootPrivileges() &&
 			 (before.venue != Existing.venue || before.entity != Existing.entity ||
 			  before.subscriber != Existing.subscriber))) {
 			return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED, "Inventory ownership changed. Retry the request.");

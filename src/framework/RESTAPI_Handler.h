@@ -611,6 +611,10 @@ namespace OpenWifi {
 				   UserInfo_.userinfo.userRole == SecurityObjects::SYSTEM;
 		}
 
+		[[nodiscard]] bool HasRootPrivileges() const {
+			return UserInfo_.userinfo.userRole == SecurityObjects::ROOT || IsInternalServiceOnly();
+		}
+
 		[[nodiscard]] inline bool IsSubscriber() const {
 			return !IsInternalServiceOnly() &&
 				   UserInfo_.userinfo.userRole == SecurityObjects::USER_ROLE::SUBSCRIBER &&
