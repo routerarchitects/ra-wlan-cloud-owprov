@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -17,7 +18,7 @@ import (
  *
  * VALIDATES POST /api/v1/authorization/deviceCommand:
  *   1. Normal authorization (entity-owned and venue-owned devices, MAC normalization, ROOT on existing device).
- *   2. Missing, invalid, and expired Bearer tokens (and internal endpoint Bearer requirement).
+ *   2. Missing, invalid, and expired bearer credentials.
  *   3. Bearer token authorization denies access to devices outside the user's entity scope.
  *   4. F5: Malformed serial numbers rejected with 400; ROOT on nonexistent device returns allowed=false (DEVICE_NOT_FOUND).
  *   5. Venue override precedence: authoritative venue role overrides broader entity role; no venue role falls back to venue's entity.
@@ -518,19 +519,20 @@ func TestDeviceCommandAuthorization(t *testing.T) {
 
 		for _, tc := range []struct {
 			name   string
-			token  string
+			key    string
 			serial string
 			allow  bool
 			reason string
 		}{
-			{"Delegated admin authorized in own entity", adminToken, entADeviceSerial, true, "ALLOWED"},
-			{"Delegated admin denied outside entity", adminToken, entBDeviceSerial, false, "OUT_OF_SCOPE"},
+			{"Delegated admin authorized in own entity", serviceKey, entADeviceSerial, true, "ALLOWED"},
+			{"Delegated admin denied outside entity", serviceKey, entBDeviceSerial, false, "OUT_OF_SCOPE"},
+			{"Delegated admin denied outside entity with invalid service credentials", "invalid-service-key", entBDeviceSerial, false, "OUT_OF_SCOPE"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				status, body, err := doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand", map[string]string{
 					"X-INTERNAL-NAME": serviceName,
-					"X-API-KEY":       serviceKey,
-					"Authorization":   tc.token,
+					"X-API-KEY":       tc.key,
+					"Authorization":   adminToken,
 				}, map[string]interface{}{"serialNumber": tc.serial, "action": "REBOOT"})
 				if err != nil {
 					t.Fatalf("Internal delegated request failed: %v", err)
@@ -582,26 +584,124 @@ func TestDeviceCommandAuthorization(t *testing.T) {
 			})
 		}
 
-		for _, tc := range []struct{ name, token string }{
+		type authorizationCase struct{ name, value string }
+		invalidAuthorization := []authorizationCase{
+			{"Empty authorization rejected despite valid service key", ""},
 			{"Malformed authorization rejected despite valid service key", "Basic invalid-devicecmd-token"},
 			{"Invalid delegated token rejected despite valid service key", "Bearer invalid-devicecmd-token"},
 			{"Expired delegated token rejected despite valid service key", "Bearer expired-devicecmd-token"},
-		} {
+		}
+		if token := os.Getenv("OWPROV_SYSTEM_BEARER_TOKEN"); token != "" {
+			invalidAuthorization = append(invalidAuthorization, authorizationCase{
+				"Bearer resolving to SYSTEM rejected despite valid service key", token,
+			})
+		} else if os.Getenv("CI") == "true" {
+			t.Fatal("Set OWPROV_SYSTEM_BEARER_TOKEN to a valid bearer that resolves to SYSTEM in the lab")
+		}
+		for _, tc := range invalidAuthorization {
 			t.Run(tc.name, func(t *testing.T) {
-				headers := map[string]string{"X-INTERNAL-NAME": serviceName, "X-API-KEY": serviceKey}
-				if tc.token != "" {
-					headers["Authorization"] = tc.token
+				headers := map[string]string{
+					"X-INTERNAL-NAME": serviceName,
+					"X-API-KEY":       serviceKey,
+					"Authorization":   tc.value,
 				}
-				status, _, err := doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand", headers,
+				status, body, err := doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand", headers,
 					map[string]interface{}{"serialNumber": entADeviceSerial, "action": "REBOOT"})
 				if err != nil {
 					t.Fatalf("Internal request failed: %v", err)
 				}
 				if status != http.StatusUnauthorized && status != http.StatusForbidden {
-					t.Fatalf("Expected 401/403, got %d", status)
+					t.Fatalf("Expected 401/403, got %d body=%s", status, body)
 				}
 			})
 		}
+
+		t.Run("Private SYSTEM can create a management policy and assign a role", func(t *testing.T) {
+			headers := map[string]string{"X-INTERNAL-NAME": serviceName, "X-API-KEY": serviceKey}
+			status, body, err := doRequestWithHeaders(http.MethodPost, internalBaseURL+"/managementPolicy/0", headers,
+				map[string]interface{}{
+					"name": fmt.Sprintf("system-policy-%d", ts),
+					"entries": []map[string]interface{}{
+						{"resources": []string{"deviceCommand"}, "access": []string{"REBOOT"}},
+					},
+				})
+			if err != nil || (status != http.StatusOK && status != http.StatusCreated) {
+				t.Fatalf("SYSTEM policy creation failed: status=%d err=%v body=%s", status, err, body)
+			}
+			var policy struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(body, &policy); err != nil || policy.ID == "" {
+				t.Fatalf("Expected a created policy ID, err=%v body=%s", err, body)
+			}
+			t.Cleanup(func() {
+				status, body, err := client.DoRequest(http.MethodDelete, "/managementPolicy/"+policy.ID, rootToken, nil)
+				if err != nil || status != http.StatusOK {
+					t.Errorf("Policy cleanup failed: status=%d err=%v body=%s", status, err, body)
+				}
+			})
+
+			status, body, err = doRequestWithHeaders(http.MethodPost, internalBaseURL+"/managementRole/0", headers,
+				map[string]interface{}{
+					"name":             fmt.Sprintf("system-role-%d", ts),
+					"entity":           entityBId,
+					"managementPolicy": policy.ID,
+					"users":            []string{adminUserId},
+				})
+			if err != nil || (status != http.StatusOK && status != http.StatusCreated) {
+				t.Fatalf("SYSTEM role assignment failed: status=%d err=%v body=%s", status, err, body)
+			}
+			var role struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(body, &role); err != nil || role.ID == "" {
+				t.Fatalf("Expected an assigned role ID, err=%v body=%s", err, body)
+			}
+			t.Cleanup(func() {
+				status, body, err := client.DoRequest(http.MethodDelete, "/managementRole/"+role.ID, rootToken, nil)
+				if err != nil || status != http.StatusOK {
+					t.Errorf("Role cleanup failed: status=%d err=%v body=%s", status, err, body)
+				}
+			})
+
+			status, body, err = doRequestWithHeaders(http.MethodPost, internalBaseURL+"/authorization/deviceCommand",
+				map[string]string{"Authorization": adminToken}, map[string]interface{}{"serialNumber": entBDeviceSerial, "action": "REBOOT"})
+			var decision authzResp
+			if err != nil || status != http.StatusOK || json.Unmarshal(body, &decision) != nil ||
+				!decision.Allowed || decision.PolicyID != policy.ID || decision.UserID != adminUserId {
+				t.Fatalf("Expected the assigned policy to authorize the delegated user: status=%d err=%v body=%s", status, err, body)
+			}
+		})
+
+		t.Run("Private SYSTEM can read the complete entity tree", func(t *testing.T) {
+			status, body, err := doRequestWithHeaders(http.MethodGet, internalBaseURL+"/entity?getTree=true",
+				map[string]string{"X-INTERNAL-NAME": serviceName, "X-API-KEY": serviceKey}, nil)
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("SYSTEM entity tree request failed: status=%d err=%v body=%s", status, err, body)
+			}
+			rootStatus, rootBody, err := client.DoRequest(http.MethodGet, "/entity?getTree=true", rootToken, nil)
+			if err != nil || rootStatus != http.StatusOK {
+				t.Fatalf("ROOT entity tree request failed: status=%d err=%v body=%s", rootStatus, err, rootBody)
+			}
+			var serviceTree, rootTree map[string]any
+			if err := json.Unmarshal(body, &serviceTree); err != nil {
+				t.Fatalf("Invalid SYSTEM entity tree: %v body=%s", err, body)
+			}
+			if rootID, _ := serviceTree["uuid"].(string); rootID == "" {
+				t.Fatalf("Expected a rooted entity tree, got %s", body)
+			}
+			for _, entityID := range []string{entityAId, entityAChildId, entityBId} {
+				if !bytes.Contains(body, []byte(entityID)) {
+					t.Errorf("SYSTEM entity tree omitted fixture %s: %s", entityID, body)
+				}
+			}
+			if err := json.Unmarshal(rootBody, &rootTree); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(serviceTree, rootTree) {
+				t.Fatalf("SYSTEM and ROOT returned different entity trees: SYSTEM=%s ROOT=%s", body, rootBody)
+			}
+		})
 
 		for _, tc := range []struct{ path, field string }{
 			{"/configuration", "configurations"},

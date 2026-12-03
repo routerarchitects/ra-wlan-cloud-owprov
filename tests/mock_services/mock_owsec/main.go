@@ -91,6 +91,7 @@ type MockStore struct {
 	users     map[string]*UserRecord        // key: id or email
 	subUsers  map[string]*SubUserRecord     // key: id
 	tokens    map[string]*UserInfoAndPolicy // key: token string
+	apiKeys   map[string]*UserInfoAndPolicy // key: registered API key
 	rootEmail string
 	rootPass  string
 }
@@ -106,6 +107,7 @@ func newMockStore() *MockStore {
 		users:     make(map[string]*UserRecord),
 		subUsers:  make(map[string]*SubUserRecord),
 		tokens:    make(map[string]*UserInfoAndPolicy),
+		apiKeys:   make(map[string]*UserInfoAndPolicy),
 		rootEmail: "tip@ucentral.com",
 		rootPass:  "Iotina@123",
 	}
@@ -151,6 +153,29 @@ func newMockStore() *MockStore {
 			ID:          rootID,
 		},
 		ExpiresOn: time.Now().Add(24 * time.Hour).Unix(),
+	}
+
+	// API keys are registered separately from bearer tokens.
+	s.apiKeys["mock-root-api-key"] = s.tokens[rootToken]
+
+	// Exercise a valid bearer whose upstream role must never grant service privilege.
+	const systemToken = "system-role-test-token"
+	const systemUserID = "00000000-0000-0000-0000-000000000008"
+	now := time.Now().Unix()
+	expires := now + 86400
+	s.tokens[systemToken] = &UserInfoAndPolicy{
+		TokenInfo: TokenInfo{
+			Token: systemToken, AccessToken: systemToken, UserRole: "system",
+			Created: now, Expires: expires, ExpiresIn: 86400,
+		},
+		UserInfo: UserInfo{
+			ID: systemUserID, Email: "system-bearer@openwifi.local", UserRole: "system",
+		},
+		WebToken: WebToken{
+			AccessToken: systemToken, TokenType: "Bearer", ID: systemUserID,
+			Created: now, Expires: expires, ExpiresIn: 86400,
+		},
+		ExpiresOn: expires,
 	}
 
 	// Pre-seed read-only / non-root test tokens
@@ -553,19 +578,9 @@ func (s *MockStore) handleOAuth2(w http.ResponseWriter, r *http.Request) {
 
 func (s *MockStore) handleValidateToken(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	hasTokenParam := query.Has("token") || query.Has("apikey") || query.Has("apiKey")
-	token := query.Get("token")
-	if token == "" {
-		token = query.Get("apikey")
-	}
-	if token == "" {
-		token = query.Get("apiKey")
-	}
+	token := strings.TrimPrefix(query.Get("token"), "Bearer ")
 
-	// Clean Bearer prefix if present
-	token = strings.TrimPrefix(token, "Bearer ")
-
-	if (hasTokenParam && token == "") || strings.HasPrefix(token, "invalid") {
+	if (query.Has("token") && token == "") || strings.HasPrefix(token, "invalid") {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -652,6 +667,26 @@ func (s *MockStore) handleValidateToken(w http.ResponseWriter, r *http.Request) 
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(info)
+}
+
+func (s *MockStore) handleValidateAPIKey(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	key := query.Get("apikey")
+	if key == "" {
+		key = query.Get("apiKey")
+	}
+
+	info, registered := s.apiKeys[key]
+	w.Header().Set("Content-Type", "application/json")
+	if !registered {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"ErrorCode":        401,
+			"ErrorDescription": "Invalid API key",
+		})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(info)
 }
 
@@ -882,7 +917,7 @@ func main() {
 	mux.HandleFunc("/api/v1/oauth2", store.handleOAuth2)
 	mux.HandleFunc("/api/v1/validateToken", store.handleValidateToken)
 	mux.HandleFunc("/api/v1/validateSubToken", store.handleValidateToken)
-	mux.HandleFunc("/api/v1/validateApiKey", store.handleValidateToken)
+	mux.HandleFunc("/api/v1/validateApiKey", store.handleValidateAPIKey)
 	mux.HandleFunc("/api/v1/user", store.handleUser)
 	mux.HandleFunc("/api/v1/user/", store.handleUser)
 	mux.HandleFunc("/api/v1/subuser", store.handleSubUser)
