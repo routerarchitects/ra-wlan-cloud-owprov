@@ -501,10 +501,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          export OWPROV_INTERNAL_SYSTEM_KEY="$(openssl rand -hex 32)"
-          echo "::add-mask::$OWPROV_INTERNAL_SYSTEM_KEY"
-          echo "OWPROV_INTERNAL_SYSTEM_KEY=$OWPROV_INTERNAL_SYSTEM_KEY" >> "$GITHUB_ENV"
-
           docker run -d \
             --name owprov \
             --network host \
@@ -523,7 +519,6 @@ jobs:
             -e STORAGE_TYPE_POSTGRESQL_DATABASE=owprov \
             -e RESTAPI_HOST_PORT=16005 \
             -e INTERNAL_RESTAPI_HOST_PORT=17005 \
-            -e OWPROV_INTERNAL_SYSTEM_KEY \
             -e SYSTEM_URI_PUBLIC=https://localhost:16005 \
             owprov:test
 
@@ -747,7 +742,8 @@ jobs:
       # ── Run RBAC immutability, policy protection, and v1/v2 role tests ─────────
       - name: Execute RBAC Immutability and Policy Protection Tests
         run: |
-          export OWPROV_INTERNAL_API_KEY="$OWPROV_INTERNAL_SYSTEM_KEY"
+          # MicroService::LoadMyConfig uses SHA-256 of SYSTEM_URI_PUBLIC as its access key.
+          export OWPROV_INTERNAL_API_KEY="$(printf '%s' 'https://localhost:16005' | sha256sum | cut -d ' ' -f1)"
           go test -count=1 -v . -run "TestManagementRoleImmutability|TestManagementRoleCreationPolicyValidation|TestManagementPolicyDeletionProtection|TestManagementRole_V1|TestManagementRole_V2|TestManagementRolePolicyQueryFilter|TestInventoryCreateScopeAuthorization|TestInventoryPlatformPersistence|TestDeviceCommandAuthorization|TestPropertyScopeAuthorizationRegressions"
         working-directory: ${{ github.workspace }}/tests/rbac_tests
         env:
@@ -767,7 +763,8 @@ jobs:
       - name: Execute Subscriber RBAC Integration Tests
         run: |
           set -euo pipefail
-          export OWPROV_INTERNAL_KEY="$OWPROV_INTERNAL_SYSTEM_KEY"
+          # MicroService::LoadMyConfig uses SHA-256 of SYSTEM_URI_PUBLIC as its access key
+          export OWPROV_INTERNAL_KEY="$(printf '%s' 'https://localhost:16005' | sha256sum | cut -d ' ' -f1)"
 
           # 0. Seed OperatorDB and SignupDB records for primary, foreign, and disposable subscribers
           docker exec postgres psql -U owprov -d owprov -v ON_ERROR_STOP=1 -c \

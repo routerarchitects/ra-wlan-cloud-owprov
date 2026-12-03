@@ -244,7 +244,6 @@ add_executable(owprov
 )
 
 target_link_libraries(owprov PUBLIC
-        OpenSSL::Crypto
         ${Poco_LIBRARIES}
         ${MySQL_LIBRARIES}
         ${ZLIB_LIBRARIES}
