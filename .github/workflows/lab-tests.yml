@@ -26,8 +26,10 @@ jobs:
           go-version: '1.22'
 
       # ── Build mock services ──────────────────────────────────────────────────
-      - name: Build mock_owsec
-        run: go build -o /tmp/mock_owsec .
+      - name: Test and build mock_owsec
+        run: |
+          go test ./...
+          go build -o /tmp/mock_owsec .
         working-directory: ${{ github.workspace }}/tests/mock_services/mock_owsec
 
       - name: Build mock_fms
@@ -752,6 +754,7 @@ jobs:
           OWPROV_V2_URL: "https://localhost:16005/api/v2"
           OWPROV_INTERNAL_URL: "https://localhost:17005/api/v1"
           OWPROV_INTERNAL_NAME: "https://owprov-integration-test.local"
+          OWPROV_SYSTEM_BEARER_TOKEN: "Bearer system-role-test-token"
           TOKEN_ROOT: "Bearer root-test-token"
           TOKEN_NO_ACCESS: "Bearer user-read-only-token"
           TOKEN_ADMIN_OPERATOR_A: "Bearer user-admin-operator-a-token"

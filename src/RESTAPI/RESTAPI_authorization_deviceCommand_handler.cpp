@@ -74,14 +74,9 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 		}
 
-		// IsAuthorized() (called by the framework before DoPost()) has already:
-		//   - Validated X-INTERNAL-NAME + X-API-KEY on Internal_ requests.
-		//   - Validated and populated UserInfo_ from the forwarded Bearer token (if present).
-		// A non-empty UserInfo_.userinfo.id means a real user identity was established.
-		// Reject pure service-only calls that carry no user identity — this endpoint always
-		// requires a delegated user token so RBAC and scoping can be evaluated.
-		std::string UserId = UserInfo_.userinfo.id;
-		if (UserId.empty()) {
+		const bool serviceRequest = IsInternalServiceOnly();
+		const std::string &UserId = UserInfo_.userinfo.id;
+		if (!serviceRequest && UserId.empty()) {
 			return UnAuthorized(RESTAPI::Errors::INVALID_TOKEN);
 		}
 
@@ -111,11 +106,13 @@ namespace OpenWifi {
 			return ReturnObject(Answer);
 		}
 
-		// 2. Root user exemption: bypass if userRole is ROOT
-		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT) {
+		// 2. Root users and verified internal services may operate on any device.
+		if (HasRootPrivileges()) {
 			Answer.set("allowed", true);
 			Answer.set("reason", "ALLOWED");
-			Answer.set("details", "Root user has full administrative command authority.");
+			Answer.set("details", serviceRequest
+				? "Internal service has full administrative command authority."
+				: "Root user has full administrative command authority.");
 			return ReturnObject(Answer);
 		}
 

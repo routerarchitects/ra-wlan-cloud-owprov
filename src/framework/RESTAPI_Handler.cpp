@@ -15,8 +15,7 @@ namespace OpenWifi {
 								  std::string &Reason) {
 		// === Principal Classification Gate (subscriber_rbac.md sec 4.1) ===
 
-		// Track 1: Pure service-to-service calls without delegated user credentials bypass user RBAC
-		if (IsInternalServiceOnly()) {
+		if (HasRootPrivileges()) {
 			return true;
 		}
 
@@ -24,9 +23,10 @@ namespace OpenWifi {
 		// When an internal service creates a subscriber record, allow the signup handler
 		// even if a subscriber Bearer token was forwarded.
 		const auto requestPath = Poco::URI(Path).getPath();
-		if (IsInternalServiceAuthenticated() &&
-			UserInfo_.userinfo.userRole == SecurityObjects::USER_ROLE::SUBSCRIBER &&
-			requestPath == "/api/v1/subscriber" && Method == Poco::Net::HTTPRequest::HTTP_POST) {
+		if (Internal_ && UserInfo_.userinfo.userRole == SecurityObjects::SUBSCRIBER &&
+			requestPath == "/api/v1/subscriber" && Method == Poco::Net::HTTPRequest::HTTP_POST &&
+			!Request->get("X-INTERNAL-NAME", "").empty() &&
+			!Request->get("X-API-KEY", "").empty() && MicroServiceIsValidAPIKEY(*Request)) {
 			return true;
 		}
 
@@ -34,15 +34,10 @@ namespace OpenWifi {
 		if (UserInfo_.userinfo.userRole == SecurityObjects::USER_ROLE::SUBSCRIBER) {
 			return AuthorizeSubscriberRequest(Path, Method, Reason);
 		}
-		if (UserInfo_.userinfo.userRole == SecurityObjects::UNKNOWN) {
+		if (UserInfo_.userinfo.userRole == SecurityObjects::UNKNOWN ||
+			UserInfo_.userinfo.userRole == SecurityObjects::SYSTEM) {
 			Reason = "Unrecognized principal.";
 			return false;
-		}
-
-		// Track 3: Administrative users (ROOT, ADMIN, CSR, etc.) -- existing logic below.
-		// 1. Bypass check only if user is root
-		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT) {
-			return true;
 		}
 
 		// 2. Map path to resource
@@ -64,8 +59,7 @@ namespace OpenWifi {
 			 Method == Poco::Net::HTTPRequest::HTTP_PUT) &&
 			ParsedBody_ && ParsedBody_->has("userRole")) {
 			const auto RequestedUserRole = ParsedBody_->get("userRole").toString();
-			if (Poco::icompare(RequestedUserRole, "root") == 0 &&
-				UserInfo_.userinfo.userRole != SecurityObjects::ROOT) {
+			if (Poco::icompare(RequestedUserRole, "root") == 0) {
 				Reason = "Only root may assign the root user role.";
 				Logger_.information(fmt::format("AUTH_DEBUG: Denied - Non-root trying to assign root role"));
 				return false;
@@ -218,7 +212,7 @@ namespace OpenWifi {
 										   const std::string &Resource,
 										   const std::string &Method,
 										   std::string *Reason) {
-		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT) {
+		if (HasRootPrivileges()) {
 			return true;
 		}
 
@@ -1122,7 +1116,7 @@ namespace OpenWifi {
 											   const std::string &CreatedVenueId,
 											   const std::string &ParentEntityId,
 											   const std::string &ParentVenueId) {
-		if (UserInfo_.userinfo.userRole == SecurityObjects::ROOT) {
+		if (HasRootPrivileges()) {
 			return true;
 		}
 
