@@ -2884,7 +2884,7 @@ static void test_send_timeout_on_stalled_peer() {
 #ifdef USE_POCO_REDIS
 static void test_raw_snapshot_and_refresh_lock(int redisPort) {
     std::cout << "[Test] test_raw_snapshot_and_refresh_lock..." << std::endl;
-    const std::string snapKey = "owprov:device-types:v1:test";
+    const std::string snapKey = "owprov:device-types:test";
     const std::string lockKey = "owprov:device-types:refresh-lock:test";
 
     try {

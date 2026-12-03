@@ -38,7 +38,7 @@ namespace OpenWifi {
 	
 	class DeviceTypeCache : public SubSystemServer {
 	  public:
-		static constexpr const char *REDIS_KEY = "owprov:device-types:v1";
+		static constexpr const char *REDIS_KEY = "owprov:device-types";
 		static constexpr const char *REDIS_LOCK_KEY = "owprov:device-types:refresh-lock";
 		static constexpr int LOCK_TTL_MS = 30000;
 		static constexpr int64_t REFRESH_INTERVAL_SEC = 3600;
