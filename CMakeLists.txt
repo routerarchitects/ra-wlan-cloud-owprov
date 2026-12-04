@@ -421,6 +421,69 @@ target_link_libraries(inventory_lifecycle_integration_test PRIVATE
         fmt::fmt)
 add_test(NAME inventory_lifecycle_integration_test COMMAND inventory_lifecycle_integration_test)
 
+add_executable(device_type_cache_integration_test
+        tests/framework_tests/DeviceTypeCacheIntegration_test.cpp
+        src/AutoDiscovery.cpp
+        src/APConfig.cpp
+        src/ConfigSanityChecker.cpp
+        src/SerialNumberCache.cpp
+        src/Signup.cpp
+        src/StorageService.cpp
+        src/RESTAPI/RESTAPI_configurations_handler.cpp
+        src/RESTAPI/RESTAPI_inventory_handler.cpp
+        src/RESTObjects/RESTAPI_ProvObjects.cpp
+        src/RESTObjects/RESTAPI_SecurityObjects.cpp
+        src/RESTObjects/RESTAPI_GWobjects.cpp
+        src/RESTObjects/RESTAPI_FMSObjects.cpp
+        src/RESTObjects/RESTAPI_SubObjects.cpp
+        src/RESTObjects/RESTAPI_CertObjects.cpp
+        src/RESTObjects/RESTAPI_OWLSobjects.cpp
+        src/RESTObjects/RESTAPI_AnalyticsObjects.cpp
+        src/storage/storage_configurations.cpp
+        src/storage/storage_contact.cpp
+        src/storage/storage_entity.cpp
+        src/storage/storage_glblraccounts.cpp
+        src/storage/storage_glblrcerts.cpp
+        src/storage/storage_inventory.cpp
+        src/storage/storage_location.cpp
+        src/storage/storage_management_roles.cpp
+        src/storage/storage_maps.cpp
+        src/storage/storage_op_contacts.cpp
+        src/storage/storage_op_locations.cpp
+        src/storage/storage_operataor.cpp
+        src/storage/storage_orion_accounts.cpp
+        src/storage/storage_overrides.cpp
+        src/storage/storage_policies.cpp
+        src/storage/storage_radius_endpoints.cpp
+        src/storage/storage_service_class.cpp
+        src/storage/storage_signup.cpp
+        src/storage/storage_sub_devices.cpp
+        src/storage/storage_tags.cpp
+        src/storage/storage_variables.cpp
+        src/storage/storage_venue.cpp
+        src/framework/ALBserver.cpp
+        src/framework/EventBusManager.cpp
+        src/framework/KafkaManager.cpp
+        src/framework/OpenAPIRequests.cpp
+        src/framework/RESTAPI_Handler.cpp
+        src/framework/ServiceRegistry.cpp
+        src/framework/SubSystemServer.cpp
+        src/framework/utils.cpp
+        src/RadiusEndpointTypes/GlobalReach.cpp
+        src/RadiusEndpointTypes/Radsec.cpp
+        src/RadiusEndpointTypes/GenericRadius.cpp
+)
+target_link_libraries(device_type_cache_integration_test PRIVATE
+        ${Poco_LIBRARIES}
+        ${MySQL_LIBRARIES}
+        ${ZLIB_LIBRARIES}
+        CppKafka::cppkafka
+        OpenSSL::Crypto
+        OpenSSL::SSL
+        resolv
+        fmt::fmt)
+add_test(NAME device_type_cache_integration_test COMMAND device_type_cache_integration_test)
+
 add_executable(service_discovery_test
         tests/framework_tests/ServiceDiscovery_test.cpp
         src/framework/MicroService.cpp

@@ -21,6 +21,7 @@ namespace OpenWifi::KafkaTopics {
 	inline const char * DEVICE_TELEMETRY = "device_telemetry";
 	inline const char * PROVISIONING_CHANGE = "provisioning_change";
 	inline const char * DEVICE_LIFECYCLE = "device_lifecycle";
+	inline const char * FIRMWARE_EVENTS = "firmware_events";
 	inline const char * RRM = "rrm";
 
 	namespace ServiceEvents {
