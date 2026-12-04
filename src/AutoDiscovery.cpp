@@ -56,7 +56,8 @@ namespace OpenWifi {
     }
 
     void AutoDiscovery::ProcessConnect(const Poco::JSON::Object::Ptr &P, std::string &FW, std::string &SN,
-                                       std::string &Compat, std::string &Conn, std::string &locale) {
+                                       std::string &Compat, std::string &Platform, std::string &Conn,
+                                       std::string &locale) {
         ReadStringField(P, uCentralProtocol::CONNECTIONIP, Conn);
         ReadStringField(P, uCentralProtocol::FIRMWARE, FW);
         if (P->has(uCentralProtocol::SERIALNUMBER))
@@ -73,6 +74,10 @@ namespace OpenWifi {
                 throw Poco::BadCastException("JSON field 'capabilities' is null");
             }
             ReadStringField(CapObj, uCentralProtocol::COMPATIBLE, Compat);
+            const auto RawPlatform = CapObj->get(uCentralProtocol::PLATFORM);
+            if (RawPlatform.isString()) {
+                Platform = RawPlatform.extract<std::string>();
+            }
         }
     }
 
@@ -101,7 +106,7 @@ namespace OpenWifi {
 		};
 
 		bool isConnection = false;
-		std::string ConnectedIP, SerialNumber, Compatible, Firmware, Locale;
+		std::string ConnectedIP, SerialNumber, Compatible, Platform, Firmware, Locale;
 		try {
 			Poco::JSON::Parser Parser;
 			auto Parsed = Parser.parse(Payload);
@@ -133,7 +138,7 @@ namespace OpenWifi {
 				ProcessPing(PingObj, Firmware, SerialNumber, Compatible, ConnectedIP, Locale);
 			} else if (PayloadObj->has("capabilities")) {
 				isConnection = true;
-				ProcessConnect(PayloadObj, Firmware, SerialNumber, Compatible, ConnectedIP, Locale);
+				ProcessConnect(PayloadObj, Firmware, SerialNumber, Compatible, Platform, ConnectedIP, Locale);
 			} else if (PayloadObj->has("disconnection")) {
 				return Types::KafkaHandlerOutcome::Success;
 			} else {
@@ -158,7 +163,8 @@ namespace OpenWifi {
 		}
 
 		try {
-			if (!StorageService()->InventoryDB().CreateFromConnection(SerialNumber, ConnectedIP, Compatible, Locale, isConnection)) {
+			if (!StorageService()->InventoryDB().CreateFromConnection(
+					SerialNumber, ConnectedIP, Compatible, Locale, isConnection, Platform)) {
 				return fail(Types::KafkaHandlerOutcome::RetryableFailure,
 					fmt::format("CreateFromConnection failed for serial: {}", SerialNumber), true);
 			}

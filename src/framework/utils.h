@@ -77,6 +77,13 @@ namespace OpenWifi::Utils {
 				std::all_of(Serial.begin(), Serial.end(),
 							[](auto i) { return std::isxdigit(static_cast<unsigned char>(i)); }));
 	}
+	[[nodiscard]] inline std::string NormalizePlatform(const std::string &RawPlatform) {
+		std::string Normalized = Poco::toUpper(Poco::trim(RawPlatform));
+		if (Normalized == "AP" || Normalized == "SWITCH" || Normalized == "OLG") {
+			return Normalized;
+		}
+		return {};
+	}
 	[[nodiscard]] bool ValidSerialNumbers(const std::vector<std::string> &Serial);
 	[[nodiscard]] bool ValidUUID(const std::string &UUID);
 	[[nodiscard]] bool ValidHostname(const std::string &hostname);

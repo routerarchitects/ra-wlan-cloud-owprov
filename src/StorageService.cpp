@@ -21,6 +21,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace {
 
@@ -734,38 +735,55 @@ namespace OpenWifi {
 			return true;
 		};
 
-		auto FixInventory = [&](const ProvObjects::InventoryTag &T) -> bool {
-			// check the venue/entity for this device.
-			ProvObjects::InventoryTag NewTag{T};
-			bool modified = false;
-			if (!T.venue.empty() && !VenueDB().Exists("id", T.venue)) {
-				NewTag.venue.clear();
-				modified = true;
+		auto FixInventory = [&](const ProvObjects::InventoryTag &record) -> bool {
+			const bool missingVenue = !record.venue.empty() && !VenueDB().Exists("id", record.venue);
+			const bool missingEntity = !record.entity.empty() && !EntityDB().Exists("id", record.entity);
+			const bool missingLocation = !record.location.empty() && !LocationDB().Exists("id", record.location);
+			const bool missingContact = !record.contact.empty() && !ContactDB().Exists("id", record.contact);
+			if (!missingVenue && !missingEntity && !missingLocation && !missingContact &&
+				record.deviceRules.rrm != "yes") {
+				return true;
 			}
 
-			if (!T.entity.empty() && !EntityDB().Exists("id", T.entity)) {
-				NewTag.entity.clear();
-				modified = true;
-			}
+			auto &inventory = InventoryDB();
+			try {
+				auto tx = BeginTransaction();
+				ProvObjects::InventoryTag before;
+				if (!inventory.GetRecordForMutation(tx, record.info.id, before)) {
+					return true;
+				}
 
-			if (!T.location.empty() && !LocationDB().Exists("id", T.location)) {
-				NewTag.location.clear();
-				modified = true;
-			}
-
-			if (!T.contact.empty() && !ContactDB().Exists("id", T.contact)) {
-				NewTag.contact.clear();
-				modified = true;
-			}
-
-			if (T.deviceRules.rrm == "yes") {
-				NewTag.deviceRules.rrm = "inherit";
-				modified = true;
-			}
-
-			if (modified) {
-				poco_warning(Logger(), fmt::format("  fixing entity: {}", T.info.name));
-				InventoryDB().UpdateRecord("id", T.info.id, NewTag);
+				auto repaired = before;
+				auto clearMissing = [&tx](auto &db, bool missing, std::string &id) {
+					if (!missing || id.empty()) {
+						return false;
+					}
+					typename std::decay_t<decltype(db)>::RecordName referenced;
+					if (db.GetRecord(tx, "id", id, referenced) || tx.HasFailed()) {
+						return false;
+					}
+					id.clear();
+					return true;
+				};
+				const bool venueRepaired = clearMissing(VenueDB(), missingVenue, repaired.venue);
+				const bool entityRepaired = clearMissing(EntityDB(), missingEntity, repaired.entity);
+				const bool locationRepaired = clearMissing(LocationDB(), missingLocation, repaired.location);
+				const bool contactRepaired = clearMissing(ContactDB(), missingContact, repaired.contact);
+				const bool rulesRepaired = repaired.deviceRules.rrm == "yes";
+				if (rulesRepaired) {
+					repaired.deviceRules.rrm = "inherit";
+				}
+				if (tx.HasFailed() ||
+					!(venueRepaired || entityRepaired || locationRepaired || contactRepaired || rulesRepaired)) {
+					return true;
+				}
+				repaired.info.modified = Utils::Now();
+				if (inventory.UpdateRecord(tx, "id", before.info.id, repaired) &&
+					inventory.QueueLifecycleUpdate(tx, repaired, before.venue) && tx.Commit()) {
+					poco_warning(Logger(), fmt::format("  fixed inventory: {}", repaired.info.name));
+				}
+			} catch (const Poco::Exception &error) {
+				Logger().log(error);
 			}
 			return true;
 		};

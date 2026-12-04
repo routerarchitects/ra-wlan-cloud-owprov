@@ -125,13 +125,17 @@ namespace {
 		Check(!payload->has("previousVenueId"), "device add must omit the previous venue");
 	}
 
-	void TestDefaultPlatform() {
+	void TestEmptyPlatformPreserved() {
+		ProvObjects::InventoryTag defaultTag;
+		Check(defaultTag.platform.empty(), "default-constructed InventoryTag platform must be empty");
+
 		auto tag = InventoryTag();
 		tag.platform.clear();
 		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_added, tag, VenueEntityId),
 			  "device add with an unspecified platform must publish");
 		const auto payload = TakePayload("device_lifecycle", "a0b1c2d3e4f5");
-		Check(payload->getValue<std::string>("platform") == "AP", "default platform must be AP");
+		Check(payload->has("platform") && payload->getValue<std::string>("platform").empty(),
+			  "device add with unspecified platform must preserve empty platform");
 	}
 
 	void TestDeviceDeleted() {
@@ -142,16 +146,18 @@ namespace {
 		Check(payload->getValue<std::string>("event") == "device_deleted", "event must be device_deleted");
 		CheckInventoryFields(*payload, tag, VenueEntityId);
 		Check(!payload->has("previousVenueId"), "device delete must omit the previous venue");
-		Check(!payload->has("platform"), "device delete must omit the platform");
+		Check(payload->has("platform") && payload->getValue<std::string>("platform") == tag.platform,
+			  "device delete must include current platform");
 	}
 
 	void CheckVenueChange(const std::string &previousVenue, const std::string &venue,
-						  const std::string &entity = "") {
+						  const std::string &entity = "", const std::string &platform = "switch") {
 		auto tag = InventoryTag();
 		tag.venue = venue;
 		if (venue.empty()) {
 			tag.entity = entity;
 		}
+		tag.platform = platform;
 		tag.subscriber.clear();
 		Check(PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated, tag, entity, previousVenue),
 			  "venue update must publish");
@@ -161,7 +167,8 @@ namespace {
 		CheckInventoryFields(*payload, tag, entity);
 		Check(payload->getValue<std::string>("previousVenueId") == previousVenue,
 			  "venue update must carry the previous venue");
-		Check(!payload->has("platform"), "venue update must omit the platform");
+		Check(payload->has("platform") && payload->getValue<std::string>("platform") == tag.platform,
+			  "update event must include current platform");
 	}
 
 	void TestMissingSerialNumber() {
@@ -304,11 +311,11 @@ namespace {
 int main() {
 	KafkaManager()->KafkaEnabled_ = true;
 	TestDeviceAdded();
-	TestDefaultPlatform();
+	TestEmptyPlatformPreserved();
 	TestDeviceDeleted();
 	CheckVenueChange("", "venue-1", VenueEntityId);
 	CheckVenueChange("venue-1", "venue-2", "entity-2");
-	CheckVenueChange("venue-2", "");
+	CheckVenueChange("venue-2", "", "", "");
 	CheckVenueChange("venue-2", "", "entity-2");
 	TestMissingSerialNumber();
 	TestVenueWithoutEntity();

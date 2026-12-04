@@ -56,6 +56,8 @@ namespace OpenWifi {
 		Poco::Timer Timer_;
 		std::unique_ptr<Poco::TimerCallback<Signup>> TimerCallback_;
 
+		bool CompleteSignup(const std::string &serialNumber, ProvObjects::SignupEntry &pending);
+
 		Signup() noexcept : SubSystemServer("SignupServer", "SIGNUP", "signup") {}
 	};
 

@@ -384,24 +384,28 @@ namespace OpenWifi {
 			if (Existing.subscriber == RemoveSubscriber) {
 				poco_information(Logger(), fmt::format("{}: removing subscriber ({})", SerialNumber,
 													   RemoveSubscriber));
-				ProvObjects::DeviceConfiguration DC;
-				if (StorageService()->ConfigurationDB().GetRecord(
-						"id", Existing.deviceConfiguration, DC)) {
-					poco_information(Logger(),
-									 fmt::format("{}: removing configuration for subscriber ({})",
-												 SerialNumber, RemoveSubscriber));
-					if (DC.subscriberOnly) {
-						if (!StorageService()->ConfigurationDB().DeleteRecord(
-								"id", Existing.deviceConfiguration)) {
-							poco_debug(Logger(), "Could not delete the subscriber configuration");
-						}
-					} else {
-						poco_debug(Logger(), "Configurations is not for a subscriber.");
-					}
-					Existing.deviceConfiguration = "";
+				auto tx = StorageService()->BeginTransaction();
+				ProvObjects::InventoryTag before;
+				if (!DB_.GetRecordForMutation(tx, Existing.info.id, before)) {
+					return InternalError(RESTAPI::Errors::RecordNotUpdated);
 				}
+				if (!InventoryScopeMatches(before)) {
+					return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED,
+										"Inventory ownership changed. Retry the request.");
+				}
+				if (before.subscriber != RemoveSubscriber) {
+					return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
+				}
+
+				Existing = before;
+				if (!Existing.deviceConfiguration.empty() &&
+					!DB_.CleanupConfiguration(tx, Existing.deviceConfiguration, Existing.info.id)) {
+					return InternalError(RESTAPI::Errors::RecordNotUpdated);
+				}
+				Existing.deviceConfiguration = "";
 				Existing.subscriber = "";
 				Existing.devClass = Provisioning::DeviceClass::ANY;
+				Existing.info.modified = Utils::Now();
 				Poco::JSON::Object state;
 				state.set("date", Utils::Now());
 				state.set("method", "auto-discovery");
@@ -409,16 +413,29 @@ namespace OpenWifi {
 				std::ostringstream OO;
 				state.stringify(OO);
 				Existing.state = OO.str();
-				StorageService()->InventoryDB().UpdateRecord("id", Existing.info.id, Existing);
 
-				// Delete subsriber and associated device records from other databases.
+				ProvObjects::InventoryTag saved;
+				if (!DB_.UpdateRecord(tx, "id", before.info.id, Existing) ||
+					!DB_.GetRecord(tx, "id", before.info.id, saved)) {
+					return InternalError(RESTAPI::Errors::RecordNotUpdated);
+				}
+				if (!DB_.QueueLifecycleUpdate(tx, saved, before.venue)) {
+					if (tx.HasFailed()) {
+						return InternalError(RESTAPI::Errors::RecordNotUpdated);
+					}
+					return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters,
+									  "Venue must have a valid owning entity.");
+				}
+				if (!tx.Commit()) {
+					return InternalError(RESTAPI::Errors::RecordNotUpdated);
+				}
+
+				// Delete subscriber and associated device records from other databases.
 				StorageService()->SignupDB().DeleteRecord("userid", RemoveSubscriber);
 				StorageService()->SubscriberDeviceDB().DeleteRecord("subscriberid", RemoveSubscriber);
 
-				RemoveMembership(StorageService()->EntityDB(), &ProvObjects::Entity::devices, "id",
-								 Existing.info.id);
 				Poco::JSON::Object Answer;
-				Existing.to_json(Answer);
+				saved.to_json(Answer);
 				SDK::GW::Device::SetSubscriber(nullptr, SerialNumber, "");
 				return ReturnObject(Answer);
 			} else {
@@ -630,19 +647,13 @@ namespace OpenWifi {
 			return InternalError(RESTAPI::Errors::RecordNotUpdated);
 		}
 
-		if (saved.venue != before.venue) {
-			const auto entityId = DB_.ResolveLifecycleEntity(saved, &tx);
-			if (!entityId) {
-				if (tx.HasFailed()) {
-					return InternalError(RESTAPI::Errors::RecordNotUpdated);
-				}
-				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters,
-								  "Venue must have a valid owning entity.");
+		if (InventoryDB::LifecycleFieldsChanged(before, saved) &&
+			!DB_.QueueLifecycleUpdate(tx, saved, before.venue)) {
+			if (tx.HasFailed()) {
+				return InternalError(RESTAPI::Errors::RecordNotUpdated);
 			}
-			tx.AfterCommit([saved, entityId = *entityId, previousVenue = before.venue]() {
-				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated,
-											saved, entityId, previousVenue);
-			});
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters,
+							  "Venue must have a valid owning entity.");
 		}
 
 		if (!MoveUsage(tx, storage->PolicyDB(), DB_, before.managementPolicy, saved.managementPolicy, saved.info.id) ||
