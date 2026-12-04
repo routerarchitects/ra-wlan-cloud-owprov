@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "Poco/Data/SQLite/Connector.h"
+#include "Poco/Data/Session.h"
+#include "Poco/Data/Statement.h"
+#include "Poco/JSON/Array.h"
+#include "Poco/JSON/Object.h"
+#include "Poco/JSON/Parser.h"
+#include "Poco/Logger.h"
+#include "Poco/Net/HTTPServerParams.h"
+#include "Poco/Net/HTTPServerRequest.h"
+#include "Poco/Net/HTTPServerResponse.h"
+#include "Poco/Net/SocketAddress.h"
+#include "Poco/TemporaryFile.h"
+
+#include "RESTAPI/RESTAPI_inventory_list_handler.h"
+#include "Signup.h"
+#include "StorageService.h"
+#include "framework/AuthClient.h"
+#include "framework/MicroServiceFuncs.h"
+#include "sdks/SDK_gw.h"
+#include "sdks/SDK_sec.h"
+
+namespace OpenWifi {
+
+	namespace {
+		std::string gTestDataDir;
+		std::atomic<uint64_t> gUuidCounter{1};
+		SecurityObjects::UserInfoAndPolicy gMockTokenUserInfo;
+		bool gMockTokenValid = false;
+	} // namespace
+
+	const std::string &MicroServiceDataDirectory() { return gTestDataDir; }
+
+	std::string MicroServiceConfigGetString(const std::string &Key,
+											const std::string &DefaultValue) {
+		if (Key == "storage.type")
+			return "sqlite";
+		if (Key == "storage.type.sqlite.db")
+			return "inventory_list_test.db";
+		return DefaultValue;
+	}
+
+	bool MicroServiceConfigGetBool(const std::string &, bool DefaultValue) { return DefaultValue; }
+
+	std::uint64_t MicroServiceConfigGetInt(const std::string &, std::uint64_t DefaultValue) {
+		return DefaultValue;
+	}
+
+	std::string MicroServiceCreateUUID() {
+		return "00000000-0000-4000-8000-" +
+			   std::to_string(100000000000ULL + gUuidCounter.fetch_add(1));
+	}
+
+	bool MicroServiceIsValidAPIKEY(const Poco::Net::HTTPServerRequest &Request) {
+		return Request.get("X-API-KEY", "") == "test-internal-key";
+	}
+
+	std::string MicroServiceRuntimeInstanceId() { return "owprov-inventory-list-test"; }
+	std::string MicroServicePrivateEndPoint() { return "https://owprov-internal:17005"; }
+	std::string MicroServicePublicEndPoint() { return "https://owprov:16005"; }
+	std::uint64_t MicroServiceID() { return 1; }
+	std::uint64_t MicroServiceDaemonBusTimer() { return 50; }
+	std::string MicroServiceMakeSystemEventMessage(const char *) { return "{}"; }
+	void MicroServiceRefreshRedisRegistration() {}
+	void MicroServiceDeleteRedisRegistration() {}
+	bool AllowExternalMicroServices() { return true; }
+
+	SubSystemServer::SubSystemServer(const std::string &Name, const std::string &LoggingPrefix,
+									 const std::string &SubSystemConfigPrefix)
+		: Name_(Name), LoggerPrefix_(LoggingPrefix), SubSystemConfigPrefix_(SubSystemConfigPrefix) {
+		Logger_ = std::make_unique<LoggerWrapper>(Poco::Logger::root());
+	}
+
+	void SubSystemServer::initialize(Poco::Util::Application &) {}
+
+	bool AuthClient::RetrieveTokenInformation(const std::string &,
+											  SecurityObjects::UserInfoAndPolicy &UInfo,
+											  std::uint64_t, bool &Expired, bool &Contacted,
+											  bool) {
+		Contacted = true;
+		Expired = false;
+		if (!gMockTokenValid) {
+			return false;
+		}
+		UInfo = gMockTokenUserInfo;
+		return true;
+	}
+
+	bool AuthClient::IsAuthorized(const std::string &SessionToken,
+								  SecurityObjects::UserInfoAndPolicy &UInfo, std::uint64_t TID,
+								  bool &Expired, bool &Contacted, bool Sub) {
+		return RetrieveTokenInformation(SessionToken, UInfo, TID, Expired, Contacted, Sub);
+	}
+
+	bool AuthClient::IsValidApiKey(const std::string &, SecurityObjects::UserInfoAndPolicy &,
+								   std::uint64_t, bool &Expired, bool &Contacted,
+								   bool &Suspended) {
+		Expired = false;
+		Contacted = true;
+		Suspended = false;
+		return false;
+	}
+
+	namespace SDK::Sec {
+		namespace User {
+			bool Exists(RESTAPIHandler *, const Types::UUID_t &) { return false; }
+			bool Get(RESTAPIHandler *, const Types::UUID_t &, SecurityObjects::UserInfo &) {
+				return false;
+			}
+		} // namespace User
+		namespace Subscriber {
+			bool Exists(RESTAPIHandler *, const Types::UUID_t &) { return false; }
+			bool Get(RESTAPIHandler *, const Types::UUID_t &, SecurityObjects::UserInfo &) {
+				return false;
+			}
+			bool Delete(RESTAPIHandler *, const Types::UUID_t &) { return true; }
+			bool Search(RESTAPIHandler *, const std::string &, const std::string &,
+						const std::string &, SecurityObjects::UserInfoList &) {
+				return false;
+			}
+		} // namespace Subscriber
+	}	  // namespace SDK::Sec
+
+	namespace SDK::GW::Device {
+		bool SetVenue(RESTAPIHandler *, const std::string &, const std::string &) { return true; }
+		bool SetEntity(RESTAPIHandler *, const std::string &, const std::string &) { return true; }
+		bool SetOwnerShip(RESTAPIHandler *, const std::string &, const std::string &,
+						  const std::string &, const std::string &) {
+			return true;
+		}
+	} // namespace SDK::GW::Device
+
+	int Signup::Start() { return 0; }
+	void Signup::Stop() {}
+	void Signup::run() {}
+	void Signup::onTimer(Poco::Timer &) {}
+
+} // namespace OpenWifi
+
+using namespace OpenWifi;
+
+namespace {
+
+	void Check(bool cond, const std::string &msg) {
+		if (!cond) {
+			throw std::runtime_error(msg);
+		}
+	}
+
+	class MockHTTPServerResponse : public Poco::Net::HTTPServerResponse {
+	  public:
+		void sendContinue() override {}
+		std::ostream &send() override {
+			sent_ = true;
+			return body_;
+		}
+		void sendFile(const std::string &, const std::string &) override { sent_ = true; }
+		void sendBuffer(const void *pBuffer, std::size_t length) override {
+			sent_ = true;
+			body_.write(static_cast<const char *>(pBuffer), static_cast<std::streamsize>(length));
+		}
+		void redirect(const std::string &, HTTPStatus status) override {
+			setStatus(status);
+			sent_ = true;
+		}
+		void requireAuthentication(const std::string &) override {
+			setStatus(HTTP_UNAUTHORIZED);
+			sent_ = true;
+		}
+		bool sent() const override { return sent_; }
+
+		std::string Body() const { return body_.str(); }
+
+	  private:
+		bool sent_ = false;
+		std::ostringstream body_;
+	};
+
+	class MockHTTPServerRequest : public Poco::Net::HTTPServerRequest {
+	  public:
+		explicit MockHTTPServerRequest(Poco::Net::HTTPServerResponse &resp)
+			: response_(resp), params_(new Poco::Net::HTTPServerParams) {}
+
+		std::istream &stream() override { return emptyBody_; }
+		const Poco::Net::SocketAddress &clientAddress() const override { return clientAddr_; }
+		const Poco::Net::SocketAddress &serverAddress() const override { return serverAddr_; }
+		const Poco::Net::HTTPServerParams &serverParams() const override { return *params_; }
+		Poco::Net::HTTPServerResponse &response() const override { return response_; }
+		bool secure() const override { return true; }
+
+	  private:
+		Poco::Net::HTTPServerResponse &response_;
+		Poco::AutoPtr<Poco::Net::HTTPServerParams> params_;
+		Poco::Net::SocketAddress clientAddr_{"127.0.0.1", 12345};
+		Poco::Net::SocketAddress serverAddr_{"127.0.0.1", 17005};
+		std::istringstream emptyBody_;
+	};
+
+	struct HttpResult {
+		Poco::Net::HTTPResponse::HTTPStatus status = Poco::Net::HTTPResponse::HTTP_OK;
+		Poco::JSON::Object::Ptr body;
+		std::string rawBody;
+	};
+
+	HttpResult InvokeInventoryGet(const std::string &uri, bool internal = true,
+								  const std::string &bearerToken = "") {
+		MockHTTPServerResponse resp;
+		MockHTTPServerRequest req(resp);
+		req.setMethod(Poco::Net::HTTPRequest::HTTP_GET);
+		req.setURI(uri);
+		if (!bearerToken.empty()) {
+			req.set("Authorization", "Bearer " + bearerToken);
+		} else if (internal) {
+			req.set("X-API-KEY", "test-internal-key");
+			req.set("X-INTERNAL-NAME", "owfms");
+		}
+
+		RESTAPIHandler::BindingMap bindings;
+		RESTAPI_GenericServerAccounting server;
+		RESTAPI_inventory_list_handler handler(bindings, Poco::Logger::root(), server, 1, internal);
+		handler.handleRequest(req, resp);
+
+		HttpResult res;
+		res.status = resp.getStatus();
+		res.rawBody = resp.Body();
+		if (!res.rawBody.empty()) {
+			Poco::JSON::Parser parser;
+			auto parsed = parser.parse(res.rawBody);
+			res.body = parsed.extract<Poco::JSON::Object::Ptr>();
+		}
+		return res;
+	}
+
+	ProvObjects::InventoryTag MakeTag(const std::string &serial, uint64_t modified,
+									  const std::string &entity = "",
+									  const std::string &venue = "",
+									  const std::string &name = "") {
+		ProvObjects::InventoryTag tag;
+		tag.info.id = MicroServiceCreateUUID();
+		tag.info.name = name.empty() ? serial : name;
+		tag.info.created = modified;
+		tag.info.modified = modified;
+		tag.serialNumber = serial;
+		tag.entity = entity;
+		tag.venue = venue;
+		tag.deviceType = "linksys_ea8300";
+		tag.devClass = "any";
+		tag.platform = "AP";
+		return tag;
+	}
+
+	std::vector<std::string> ExtractSerials(const Poco::JSON::Object::Ptr &body,
+											bool serialOnly) {
+		std::vector<std::string> out;
+		if (serialOnly) {
+			auto arr = body->getArray("serialNumbers");
+			for (std::size_t i = 0; i < arr->size(); ++i) {
+				out.push_back(arr->getElement<std::string>(i));
+			}
+		} else {
+			auto arr = body->getArray("taglist");
+			for (std::size_t i = 0; i < arr->size(); ++i) {
+				auto obj = arr->getObject(i);
+				out.push_back(obj->getValue<std::string>("serialNumber"));
+			}
+		}
+		return out;
+	}
+
+	void ClearInventoryTable() {
+		Poco::Data::Session session = StorageService()->Pool().get();
+		session << "DELETE FROM inventory", Poco::Data::Keywords::now;
+	}
+
+	void TestCompositeModifiedSerialIndex() {
+		// Verify composite index (modified, serialnumber) exists after Storage::Start()
+		auto VerifyIndex = [&]() {
+			Poco::Data::Session session = StorageService()->Pool().get();
+			std::vector<Poco::Tuple<int, int, std::string>> rows;
+			session << "PRAGMA index_info('inventory_modified_serial_index')",
+				Poco::Data::Keywords::into(rows), Poco::Data::Keywords::now;
+			Check(rows.size() == 2,
+				  "inventory_modified_serial_index must exist with 2 columns");
+			Check(rows[0].get<2>() == "modified",
+				  "inventory_modified_serial_index first column must be modified");
+			Check(rows[1].get<2>() == "serialnumber",
+				  "inventory_modified_serial_index second column must be serialnumber");
+		};
+
+		VerifyIndex();
+
+		// Verify existing-table Upgrade() restores missing composite index
+		{
+			Poco::Data::Session session = StorageService()->Pool().get();
+			session << "DROP INDEX inventory_modified_serial_index", Poco::Data::Keywords::now;
+			std::vector<Poco::Tuple<int, int, std::string>> rows;
+			session << "PRAGMA index_info('inventory_modified_serial_index')",
+				Poco::Data::Keywords::into(rows), Poco::Data::Keywords::now;
+			Check(rows.empty(), "dropped index should be absent before Upgrade()");
+		}
+
+		uint32_t toVersion = 0;
+		Check(StorageService()->InventoryDB().Upgrade(0, toVersion),
+			  "InventoryDB::Upgrade must succeed");
+		VerifyIndex();
+	}
+
+	void TestKeysetAfterPagination() {
+		ClearInventoryTable();
+		auto &db = StorageService()->InventoryDB();
+
+		// Insert out of serialNumber order to verify deterministic ordering
+		const std::vector<std::string> initialSerials{
+			"001122334405", "001122334402", "001122334404", "001122334401", "001122334403"};
+		for (const auto &serial : initialSerials) {
+			Check(db.CreateRecord(MakeTag(serial, 1000)), "Failed to seed " + serial);
+		}
+
+		// Page 1: limit=2
+		auto p1 = InvokeInventoryGet("/api/v1/inventory?limit=2&serialOnly=true");
+		Check(p1.status == Poco::Net::HTTPResponse::HTTP_OK, "Page 1 must return 200");
+		Check(ExtractSerials(p1.body, true) ==
+				  std::vector<std::string>({"001122334401", "001122334402"}),
+			  "Page 1 must return first two serials in ascending order");
+
+		// Simulate concurrent mutations behind the cursor: insert before cursor + delete before cursor
+		Check(db.CreateRecord(MakeTag("001122334400", 1005)),
+			  "Failed to insert concurrent pre-cursor row");
+		Check(db.DeleteRecord("serialNumber", std::string("001122334401")),
+			  "Failed to delete concurrent pre-cursor row");
+
+		// Page 2: after=001122334402&limit=2 must not miss 001122334403 or duplicate 001122334402
+		auto p2 = InvokeInventoryGet("/api/v1/inventory?after=001122334402&limit=2&serialOnly=true");
+		Check(p2.status == Poco::Net::HTTPResponse::HTTP_OK, "Page 2 must return 200");
+		Check(ExtractSerials(p2.body, true) ==
+				  std::vector<std::string>({"001122334403", "001122334404"}),
+			  "Page 2 with after=001122334402 must return 001122334403 and 001122334404");
+
+		// Page 3: after=001122334404&limit=2
+		auto p3 = InvokeInventoryGet("/api/v1/inventory?after=001122334404&limit=2&serialOnly=true");
+		Check(p3.status == Poco::Net::HTTPResponse::HTTP_OK, "Page 3 must return 200");
+		Check(ExtractSerials(p3.body, true) == std::vector<std::string>({"001122334405"}),
+			  "Page 3 with after=001122334404 must return 001122334405");
+
+		// Page 4: after=001122334405&limit=2 -> empty
+		auto p4 = InvokeInventoryGet("/api/v1/inventory?after=001122334405&limit=2&serialOnly=true");
+		Check(p4.status == Poco::Net::HTTPResponse::HTTP_OK, "Page 4 must return 200");
+		Check(ExtractSerials(p4.body, true).empty(), "Page 4 after last serial must be empty");
+
+		// Empty after= behaves like starting from the beginning
+		auto pEmptyAfter = InvokeInventoryGet("/api/v1/inventory?after=&limit=2&serialOnly=true");
+		Check(pEmptyAfter.status == Poco::Net::HTTPResponse::HTTP_OK, "Empty after= must return 200");
+		Check(ExtractSerials(pEmptyAfter.body, true) ==
+				  std::vector<std::string>({"001122334400", "001122334402"}),
+			  "Empty after= must return first page");
+
+		auto invalidAfter = InvokeInventoryGet("/api/v1/inventory?after=not-a-serial");
+		Check(invalidAfter.status == Poco::Net::HTTPResponse::HTTP_BAD_REQUEST,
+			  "Malformed serial cursor must return 400");
+	}
+
+	void TestModifiedAfterDeltaAndCombinedAfter() {
+		ClearInventoryTable();
+		auto &db = StorageService()->InventoryDB();
+
+		Check(db.CreateRecord(MakeTag("001122334410", 100)), "Failed to seed 4410");
+		Check(db.CreateRecord(MakeTag("001122334420", 200)), "Failed to seed 4420");
+		Check(db.CreateRecord(MakeTag("001122334430", 250)), "Failed to seed 4430");
+		Check(db.CreateRecord(MakeTag("001122334440", 200)), "Failed to seed 4440");
+		Check(db.CreateRecord(MakeTag("001122334450", 300)), "Failed to seed 4450");
+		Check(db.CreateRecord(MakeTag("001122334460", 150)), "Failed to seed 4460");
+		{
+			Poco::Data::Session session = StorageService()->Pool().get();
+			session << "UPDATE inventory SET modified = NULL WHERE serialnumber = '001122334460'",
+				Poco::Data::Keywords::now;
+		}
+
+		// Delta filter: modifiedAfter=200 must return rows with modified >= 200 ordered by serialNumber ASC
+		auto deltaAll = InvokeInventoryGet("/api/v1/inventory?modifiedAfter=200&serialOnly=true");
+		Check(deltaAll.status == Poco::Net::HTTPResponse::HTTP_OK,
+			  "modifiedAfter=200 must return 200");
+		Check(ExtractSerials(deltaAll.body, true) ==
+				  std::vector<std::string>(
+					  {"001122334420", "001122334430", "001122334440", "001122334450"}),
+			  "modifiedAfter=200 must return only records with modified >= 200");
+
+		// Delta filter with countOnly=true
+		auto deltaCount = InvokeInventoryGet("/api/v1/inventory?modifiedAfter=200&countOnly=true");
+		Check(deltaCount.status == Poco::Net::HTTPResponse::HTTP_OK,
+			  "modifiedAfter=200&countOnly=true must return 200");
+		Check(deltaCount.body->getValue<uint64_t>("count") == 4,
+			  "modifiedAfter=200&countOnly=true must return count=4");
+
+		// Combined modifiedAfter + after keyset traversal with full taglist payload
+		auto dp1 = InvokeInventoryGet("/api/v1/inventory?modifiedAfter=200&limit=2");
+		Check(dp1.status == Poco::Net::HTTPResponse::HTTP_OK, "Delta page 1 must return 200");
+		Check(ExtractSerials(dp1.body, false) ==
+				  std::vector<std::string>({"001122334420", "001122334430"}),
+			  "Delta page 1 must return 4420 and 4430");
+
+		auto dp2 =
+			InvokeInventoryGet("/api/v1/inventory?modifiedAfter=200&after=001122334430&limit=2");
+		Check(dp2.status == Poco::Net::HTTPResponse::HTTP_OK, "Delta page 2 must return 200");
+		Check(ExtractSerials(dp2.body, false) ==
+				  std::vector<std::string>({"001122334440", "001122334450"}),
+			  "Delta page 2 must return 4440 and 4450");
+
+		auto dp3 =
+			InvokeInventoryGet("/api/v1/inventory?modifiedAfter=200&after=001122334450&limit=2");
+		Check(dp3.status == Poco::Net::HTTPResponse::HTTP_OK, "Delta page 3 must return 200");
+		Check(ExtractSerials(dp3.body, false).empty(), "Delta page 3 must be empty");
+
+		// modifiedAfter=0 returns all records
+		auto deltaZero = InvokeInventoryGet("/api/v1/inventory?modifiedAfter=0&serialOnly=true");
+		Check(deltaZero.status == Poco::Net::HTTPResponse::HTTP_OK,
+			  "modifiedAfter=0 must return 200");
+		Check(ExtractSerials(deltaZero.body, true).size() == 6,
+		  "modifiedAfter=0 must include all records, including a legacy NULL timestamp");
+
+		// Invalid modifiedAfter must return 400 Bad Request
+		for (const auto &bad : {"/api/v1/inventory?modifiedAfter=abc",
+								"/api/v1/inventory?modifiedAfter=-1",
+								"/api/v1/inventory?modifiedAfter=",
+								"/api/v1/inventory?modifiedAfter=9223372036854775808",
+								"/api/v1/inventory?modifiedAfter=99999999999999999999999999"}) {
+			auto res = InvokeInventoryGet(bad);
+			Check(res.status == Poco::Net::HTTPResponse::HTTP_BAD_REQUEST,
+				  std::string("Invalid modifiedAfter must return 400: ") + bad);
+		}
+	}
+
+	void TestOffsetLimitAndFiltersCompatibility() {
+		ClearInventoryTable();
+		auto &db = StorageService()->InventoryDB();
+
+		const std::string entA = "entity-a-uuid";
+		const std::string entB = "entity-b-uuid";
+		const std::string ven1 = "venue-1-uuid";
+
+		auto first = MakeTag("001122334401", 100, entA, "", "alpha");
+		auto second = MakeTag("001122334402", 200, entA, ven1, "charlie");
+		first.subscriber = second.subscriber = "test-subscriber";
+		Check(db.CreateRecord(first), "seed 01");
+		Check(db.CreateRecord(second), "seed 02");
+		Check(db.CreateRecord(MakeTag("001122334403", 300, entA, "", "bravo")), "seed 03");
+		Check(db.CreateRecord(MakeTag("001122334404", 300, entB, "", "delta")), "seed 04");
+
+		// Legacy offset/limit when after and modifiedAfter are omitted
+		auto legacyPage = InvokeInventoryGet("/api/v1/inventory?offset=1&limit=2&serialOnly=true");
+		Check(legacyPage.status == Poco::Net::HTTPResponse::HTTP_OK, "Legacy offset/limit must return 200");
+		Check(ExtractSerials(legacyPage.body, true) ==
+				  std::vector<std::string>({"001122334402", "001122334403"}),
+			  "Legacy offset=1&limit=2 must return 2nd and 3rd serials");
+
+		// Legacy custom orderBy when after is omitted
+		auto customOrder = InvokeInventoryGet("/api/v1/inventory?orderBy=name:d&limit=2&serialOnly=true");
+		Check(customOrder.status == Poco::Net::HTTPResponse::HTTP_OK, "Legacy orderBy=name:d must return 200");
+		Check(ExtractSerials(customOrder.body, true) ==
+				  std::vector<std::string>({"001122334404", "001122334402"}),
+			  "Legacy orderBy=name:d must sort by name descending");
+
+		// Legacy countOnly when after and modifiedAfter are omitted
+		auto totalCount = InvokeInventoryGet("/api/v1/inventory?countOnly=true");
+		Check(totalCount.status == Poco::Net::HTTPResponse::HTTP_OK, "Legacy countOnly must return 200");
+		Check(totalCount.body->getValue<uint64_t>("count") == 4, "Legacy countOnly must return 4");
+
+		auto subscriberList = InvokeInventoryGet(
+			"/api/v1/inventory?subscriber=test-subscriber&offset=1&limit=1&countOnly=true&serialOnly=true");
+		Check(subscriberList.status == Poco::Net::HTTPResponse::HTTP_OK &&
+				  subscriberList.body->has("serialNumbers") &&
+				  ExtractSerials(subscriberList.body, true).size() == 2,
+			  "Legacy subscriber listing must retain its fixed first page and serialNumbers response");
+
+		// Entity filter combined with modifiedAfter + after
+		auto entDelta = InvokeInventoryGet(
+			"/api/v1/inventory?entity=" + entA + "&modifiedAfter=200&after=001122334402&serialOnly=true");
+		Check(entDelta.status == Poco::Net::HTTPResponse::HTTP_OK,
+			  "entity + modifiedAfter + after must return 200");
+		Check(ExtractSerials(entDelta.body, true) == std::vector<std::string>({"001122334403"}),
+			  "entity + modifiedAfter + after must filter to entity A records after cursor");
+
+		// Venue filter without delta/cursor
+		auto venList = InvokeInventoryGet("/api/v1/inventory?venue=" + ven1 + "&serialOnly=true");
+		Check(venList.status == Poco::Net::HTTPResponse::HTTP_OK, "venue filter must return 200");
+		Check(ExtractSerials(venList.body, true) == std::vector<std::string>({"001122334402"}),
+			  "venue filter must return only matching venue record");
+
+		// Incompatible orderBy with after must return 400; compatible serialNumber:a must return 200
+		auto badOrder1 = InvokeInventoryGet("/api/v1/inventory?after=001122334401&orderBy=name:a");
+		Check(badOrder1.status == Poco::Net::HTTPResponse::HTTP_BAD_REQUEST,
+			  "after with orderBy=name:a must return 400");
+		auto badOrder2 =
+			InvokeInventoryGet("/api/v1/inventory?after=001122334401&orderBy=serialNumber:d");
+		Check(badOrder2.status == Poco::Net::HTTPResponse::HTTP_BAD_REQUEST,
+			  "after with orderBy=serialNumber:d must return 400");
+		auto goodOrder = InvokeInventoryGet(
+			"/api/v1/inventory?after=001122334401&orderBy=serialNumber:a&limit=2&serialOnly=true");
+		Check(goodOrder.status == Poco::Net::HTTPResponse::HTTP_OK,
+			  "after with orderBy=serialNumber:a must return 200");
+		Check(ExtractSerials(goodOrder.body, true) ==
+				  std::vector<std::string>({"001122334402", "001122334403"}),
+			  "after with orderBy=serialNumber:a must return ordered page");
+	}
+
+	void TestScopedNonRootDeltaAndAfter() {
+		ClearInventoryTable();
+		AuthCache::GetInstance()->Clear();
+
+		auto &invDb = StorageService()->InventoryDB();
+		auto &entDb = StorageService()->EntityDB();
+		auto &polDb = StorageService()->PolicyDB();
+		auto &roleDb = StorageService()->RolesDB();
+
+		const std::string entAllowed = "scoped-ent-allowed";
+		const std::string entOther = "scoped-ent-other";
+		const std::string userId = "scoped-user-1";
+		const std::string policyId = "scoped-policy-inv-read";
+		const std::string roleId = "scoped-role-inv-read";
+
+		ProvObjects::Entity eAllowed;
+		eAllowed.info.id = entAllowed;
+		eAllowed.info.name = "Allowed Entity";
+		eAllowed.info.created = eAllowed.info.modified = 100;
+		eAllowed.parent = EntityDB::RootUUID();
+		entDb.DeleteRecord("id", entAllowed);
+		Check(entDb.CreateRecord(eAllowed), "Failed to create allowed entity");
+
+		ProvObjects::Entity eOther;
+		eOther.info.id = entOther;
+		eOther.info.name = "Other Entity";
+		eOther.info.created = eOther.info.modified = 100;
+		eOther.parent = EntityDB::RootUUID();
+		entDb.DeleteRecord("id", entOther);
+		Check(entDb.CreateRecord(eOther), "Failed to create other entity");
+
+		ProvObjects::ManagementPolicy pol;
+		pol.info.id = policyId;
+		pol.info.name = "Inventory Read";
+		pol.info.created = pol.info.modified = 100;
+		pol.entries.push_back(ProvObjects::ManagementPolicyEntry{
+			.users = {}, .resources = {"inventory"}, .access = {"READ"}, .policy = ""});
+		polDb.DeleteRecord("id", policyId);
+		Check(polDb.CreateRecord(pol), "Failed to create scoped policy");
+
+		ProvObjects::ManagementRole role;
+		role.info.id = roleId;
+		role.info.name = "Entity Inventory Reader";
+		role.info.created = role.info.modified = 100;
+		role.managementPolicy = policyId;
+		role.users = {userId};
+		role.entity = entAllowed;
+		roleDb.DeleteRecord("id", roleId);
+		Check(roleDb.CreateRecord(role), "Failed to create scoped role");
+
+		Check(invDb.CreateRecord(MakeTag("001122335501", 100, entAllowed)), "seed 5501");
+		Check(invDb.CreateRecord(MakeTag("001122335502", 200, entAllowed)), "seed 5502");
+		Check(invDb.CreateRecord(MakeTag("001122335503", 300, entOther)), "seed 5503");
+		Check(invDb.CreateRecord(MakeTag("001122335504", 350, entAllowed)), "seed 5504");
+
+		gMockTokenValid = true;
+		gMockTokenUserInfo = SecurityObjects::UserInfoAndPolicy{};
+		gMockTokenUserInfo.userinfo.id = userId;
+		gMockTokenUserInfo.userinfo.email = "scoped@example.com";
+		gMockTokenUserInfo.userinfo.userRole = SecurityObjects::ADMIN;
+
+		auto cnt = InvokeInventoryGet("/api/v1/inventory?modifiedAfter=200&countOnly=true", false,
+									  "scoped-token");
+		Check(cnt.status == Poco::Net::HTTPResponse::HTTP_OK, "Scoped countOnly must return 200");
+		Check(cnt.body->getValue<uint64_t>("count") == 2,
+			  "Scoped countOnly with modifiedAfter=200 must exclude entOther and old records");
+
+		auto p1 = InvokeInventoryGet("/api/v1/inventory?modifiedAfter=200&limit=1&serialOnly=true",
+									 false, "scoped-token");
+		Check(p1.status == Poco::Net::HTTPResponse::HTTP_OK, "Scoped page 1 must return 200");
+		Check(ExtractSerials(p1.body, true) == std::vector<std::string>({"001122335502"}),
+			  "Scoped page 1 must return 5502");
+
+		auto p2 = InvokeInventoryGet(
+			"/api/v1/inventory?modifiedAfter=200&after=001122335502&limit=1&serialOnly=true", false,
+			"scoped-token");
+		Check(p2.status == Poco::Net::HTTPResponse::HTTP_OK, "Scoped page 2 must return 200");
+		Check(ExtractSerials(p2.body, true) == std::vector<std::string>({"001122335504"}),
+			  "Scoped page 2 must return 5504 and skip entOther 5503");
+
+		gMockTokenValid = false;
+	}
+
+} // namespace
+
+int main() {
+	gTestDataDir = Poco::TemporaryFile::tempName();
+	std::filesystem::create_directories(gTestDataDir);
+
+	Check(StorageService()->Start() == 0, "StorageService must start on SQLite");
+
+	int exitCode = EXIT_SUCCESS;
+	try {
+		TestCompositeModifiedSerialIndex();
+		TestKeysetAfterPagination();
+		TestModifiedAfterDeltaAndCombinedAfter();
+		TestOffsetLimitAndFiltersCompatibility();
+		TestScopedNonRootDeltaAndAfter();
+	} catch (const std::exception &e) {
+		std::cerr << "TEST FAILURE: " << e.what() << '\n';
+		exitCode = EXIT_FAILURE;
+	}
+
+	StorageService()->Stop();
+	std::filesystem::remove_all(gTestDataDir);
+	if (exitCode == EXIT_SUCCESS) {
+		std::cout << "InventoryList_test passed.\n";
+	}
+	return exitCode;
+}
