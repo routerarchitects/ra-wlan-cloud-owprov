@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 // Created by stephane bourque on 2022-10-25.
 //
@@ -76,6 +82,13 @@ namespace OpenWifi::Utils {
 				(Serial.size() <= uCentralProtocol::SERIAL_NUMBER_LENGTH) &&
 				std::all_of(Serial.begin(), Serial.end(),
 							[](auto i) { return std::isxdigit(static_cast<unsigned char>(i)); }));
+	}
+	[[nodiscard]] inline std::string NormalizePlatform(const std::string &RawPlatform) {
+		std::string Normalized = Poco::toUpper(Poco::trim(RawPlatform));
+		if (Normalized == "AP" || Normalized == "SWITCH" || Normalized == "OLG") {
+			return Normalized;
+		}
+		return {};
 	}
 	[[nodiscard]] bool ValidSerialNumbers(const std::vector<std::string> &Serial);
 	[[nodiscard]] bool ValidUUID(const std::string &UUID);

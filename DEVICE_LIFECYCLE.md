@@ -15,13 +15,14 @@ a `system` envelope with the publishing service's `id` and `host`, and a
 | `entityId` | Owning entity ID whenever `venueId` is set. With no venue, this is the inventory record's direct entity ID or an empty string |
 | `deviceType` | Saved device type |
 | `subscriberId` | Saved subscriber ID, or an empty string when unassigned |
-| `previousVenueId` | Included on a venue update. Empty when the device previously had no venue |
-| `platform` | Included on creation. Defaults to `AP` when empty |
+| `previousVenueId` | Included on `device_venue_updated`. Empty when the device previously had no venue |
+| `platform` | Saved platform, or an empty string when unknown |
 
-An add reports a newly committed inventory row. A venue update reports the before
-and after venue IDs for a committed change. A delete reports the last saved
-placement of the removed inventory row. A device moved out of a venue can have
-an empty `venueId` and a populated `previousVenueId`.
+An add reports a newly committed inventory row. The existing
+`device_venue_updated` event also reports changes to entity, subscriber,
+device type, and platform. Its `previousVenueId` and `venueId` can be identical.
+A delete reports the last saved inventory state. A device moved out of a venue can
+have an empty `venueId` and a populated `previousVenueId`.
 
 If legacy inventory refers to a venue whose owning entity cannot be resolved,
 the delete returns an error and preserves both inventory and any subscriber
@@ -48,13 +49,10 @@ updates.
 
 Signup completion updates the subscriber link, MAC address, and signup state
 on an existing inventory row. Timeout cleanup can clear that link and add a
-release note when the row belongs to the expired signup. These workflows do
-not create or delete inventory or change its venue, so they do not emit a
-lifecycle event. A consumer that tracks subscriber ownership must reconcile it
-with OWPROV inventory.
+release note when the row belongs to the expired signup. Both operations emit
+`device_venue_updated` when their inventory write commits.
 
 On startup, the consistency check clears inventory references to missing
 venues, entities, locations, and contacts, and normalizes legacy RRM rules.
-It updates inventory directly as part of startup repair and emits no lifecycle
-event. If it clears a venue, consumers can retain the old placement until they
-reconcile against OWPROV inventory.
+Each committed inventory repair updates the modification timestamp and emits
+`device_venue_updated` with the current inventory values.

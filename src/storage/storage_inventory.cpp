@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -68,12 +74,13 @@ namespace OpenWifi {
 	bool InventoryDB::Upgrade([[maybe_unused]] uint32_t from, uint32_t &to) {
 		to = Version();
 		std::vector<std::string> Script{
+			"alter table " + TableName_ + " add column modified bigint",
 			"alter table " + TableName_ + " add column state text",
 			"alter table " + TableName_ + " add column locale varchar(16)",
 			"alter table " + TableName_ + " add column realMacAddress text",
 			"alter table " + TableName_ + " add column devClass text",
 			"alter table " + TableName_ + " add column deviceRules text",
-            "alter table " + TableName_ + " add column platform text default 'AP'",
+            "alter table " + TableName_ + " add column platform text",
             "alter table " + TableName_ + " add column imported bigint",
             "alter table " + TableName_ + " add column connected bigint",
 			"alter table " + TableName_ + " add column doNotAllowOverrides boolean"};
@@ -85,6 +92,47 @@ namespace OpenWifi {
 			} catch (...) {
 			}
 		}
+
+		try {
+			auto Session = Pool_.get();
+			if (Type_ == OpenWifi::DBType::mysql) {
+				uint64_t HasIndex = 0;
+				std::string CheckIndex =
+					"SELECT COUNT(*) FROM information_schema.statistics "
+					"WHERE table_schema = DATABASE() AND table_name = ? "
+					"AND index_name = 'inventory_modified_serial_index'";
+				std::string UseTable = TableName_;
+				Session << CheckIndex,
+					Poco::Data::Keywords::into(HasIndex),
+					Poco::Data::Keywords::use(UseTable),
+					Poco::Data::Keywords::now;
+				if (HasIndex == 0) {
+					// MySQL requires a prefix for TEXT columns. This covers the full serial.
+					Session << fmt::format("CREATE INDEX inventory_modified_serial_index ON {} "
+											"(modified, serialnumber({}))",
+											TableName_, uCentralProtocol::SERIAL_NUMBER_LENGTH),
+						Poco::Data::Keywords::now;
+				}
+			} else {
+				// On PostgreSQL allow older service instances to write during the index build.
+				const auto Concurrently = Type_ == OpenWifi::DBType::pgsql ? "CONCURRENTLY " : "";
+				Session << fmt::format("CREATE INDEX {}IF NOT EXISTS inventory_modified_serial_index "
+											"ON {} (modified, serialnumber)",
+											Concurrently, TableName_),
+					Poco::Data::Keywords::now;
+			}
+		} catch (const Poco::Exception &E) {
+			Logger().error(fmt::format(
+				"InventoryDB: Failed to ensure composite index 'inventory_modified_serial_index' on '{}': {}",
+				TableName_, E.displayText()));
+			return false;
+		} catch (const std::exception &E) {
+			Logger().error(fmt::format(
+				"InventoryDB: Failed to ensure composite index 'inventory_modified_serial_index' on '{}': {}",
+				TableName_, E.what()));
+			return false;
+		}
+
 		return EnsureSerialUniqueIndex();
 	}
 
@@ -226,6 +274,13 @@ namespace OpenWifi {
 		return db.UpdateRecord(tx, "id", configId, config);
 	}
 
+	bool InventoryDB::LifecycleFieldsChanged(const ProvObjects::InventoryTag &before,
+												 const ProvObjects::InventoryTag &after) {
+		return before.venue != after.venue || before.entity != after.entity ||
+			   before.deviceType != after.deviceType || before.platform != after.platform ||
+			   before.subscriber != after.subscriber;
+	}
+
 	std::optional<std::string> InventoryDB::ResolveLifecycleEntity(
 		const ProvObjects::InventoryTag &record, DbTransaction *tx) {
 		if (record.venue.empty()) {
@@ -271,13 +326,29 @@ namespace OpenWifi {
 		return std::nullopt;
 	}
 
+	bool InventoryDB::QueueLifecycleUpdate(DbTransaction &tx,
+											const ProvObjects::InventoryTag &saved,
+											const std::string &previousVenue) {
+		const auto entityId = ResolveLifecycleEntity(saved, &tx);
+		if (!entityId) {
+			return false;
+		}
+		tx.AfterCommit([saved, entityId = *entityId, previousVenue]() {
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated,
+										saved, entityId, previousVenue);
+		});
+		return true;
+	}
+
 	bool InventoryDB::CreateFromConnection(const std::string &SerialNumberRaw,
 										   const std::string &ConnectionInfo,
 										   const std::string &DeviceType,
 										   const std::string &Locale,
-										   const bool isConnection) {
+										   const bool isConnection,
+										   const std::string &Platform) {
 
 		const std::string SerialNumber = Poco::toLower(SerialNumberRaw);
+		const std::string NormalizedPlatform = Utils::NormalizePlatform(Platform);
 		if (!Utils::ValidSerialNumber(SerialNumber)) {
 			Logger().error(fmt::format(
 				"CreateFromConnection called with invalid serial number '{}'.", SerialNumberRaw));
@@ -385,6 +456,7 @@ namespace OpenWifi {
 							.created = Now, .createdBy = "*system", .note = "Auto discovered"});
 						NewDevice.serialNumber = SerialNumber;
 						NewDevice.deviceType = DeviceType;
+						NewDevice.platform = NormalizedPlatform;
 						NewDevice.locale = Locale;
 						nlohmann::json StateDoc;
 						StateDoc["method"] = "auto-discovery";
@@ -435,9 +507,16 @@ namespace OpenWifi {
 					}
 
 					// Device already exists, do we need to modify anything?
+					const std::string previousDeviceType = ExistingDevice.deviceType;
+					const std::string previousPlatform = ExistingDevice.platform;
+					const std::string previousVenue = ExistingDevice.venue;
 					bool modified = false;
-					if (ExistingDevice.deviceType != DeviceType) {
+					if (!DeviceType.empty() && ExistingDevice.deviceType != DeviceType) {
 						ExistingDevice.deviceType = DeviceType;
+						modified = true;
+					}
+					if (!NormalizedPlatform.empty() && ExistingDevice.platform != NormalizedPlatform) {
+						ExistingDevice.platform = NormalizedPlatform;
 						modified = true;
 					}
 
@@ -474,6 +553,16 @@ namespace OpenWifi {
 						if (!UpdateRecord(tx, "id", ExistingDevice.info.id, ExistingDevice)) {
 							Logger().error(Poco::format("Could not update %s in inventory.", SerialNumber));
 							return false;
+						}
+
+						if (ExistingDevice.deviceType != previousDeviceType ||
+							ExistingDevice.platform != previousPlatform) {
+							ProvObjects::InventoryTag saved;
+							if (!GetRecord(tx, "id", ExistingDevice.info.id, saved) ||
+								!QueueLifecycleUpdate(tx, saved, previousVenue)) {
+								return false;
+							}
+							ExistingDevice = std::move(saved);
 						}
 					}
 

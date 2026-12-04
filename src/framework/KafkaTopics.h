@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -21,6 +27,7 @@ namespace OpenWifi::KafkaTopics {
 	inline const char * DEVICE_TELEMETRY = "device_telemetry";
 	inline const char * PROVISIONING_CHANGE = "provisioning_change";
 	inline const char * DEVICE_LIFECYCLE = "device_lifecycle";
+	inline const char * FIRMWARE_EVENTS = "firmware_events";
 	inline const char * RRM = "rrm";
 
 	namespace ServiceEvents {

@@ -574,7 +574,6 @@ namespace OpenWifi {
 			inventory.info.name = device.serialNumber;
 			inventory.serialNumber = device.serialNumber;
 			inventory.devClass = "any";
-			inventory.platform = "AP";
 		} else {
 			inventory.info.modified = Utils::Now();
 		}
@@ -626,7 +625,7 @@ namespace OpenWifi {
 		}
 
 		std::optional<std::string> entityId;
-		if (creating || venueChanged) {
+		if (creating || InventoryDB::LifecycleFieldsChanged(before, saved)) {
 			entityId = db.ResolveLifecycleEntity(saved, &tx);
 			if (!entityId) {
 				return false;

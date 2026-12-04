@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 // Created by stephane bourque on 2022-02-22.
 //
@@ -45,6 +51,90 @@ namespace OpenWifi {
 		StorageService()->SignupDB().RemoveIncompleteSignups();
 	}
 
+	bool Signup::CompleteSignup(const std::string &serialNumber, ProvObjects::SignupEntry &pending) {
+		auto *storage = StorageService();
+		auto &inventory = storage->InventoryDB();
+		ProvObjects::InventoryTag observed;
+		if (!inventory.GetRecord("serialNumber", serialNumber, observed) || observed.deviceType.empty()) {
+			return false;
+		}
+
+		const auto serviceClass = storage->ServiceClassDB().DefaultForOperator(pending.operatorId);
+		try {
+			auto tx = storage->BeginTransaction();
+			auto &signups = storage->SignupDB();
+			ProvObjects::SignupEntry signup;
+			if (!signups.GetRecordForMutation(tx, pending.info.id, signup)) {
+				return false;
+			}
+			if (signup.completed != 0 || signup.statusCode != ProvObjects::SignupWaitingForDevice ||
+				signup.macAddress != pending.macAddress || signup.operatorId != pending.operatorId) {
+				pending = std::move(signup);
+				return false;
+			}
+
+			ProvObjects::InventoryTag device;
+			if (!inventory.GetRecordForMutation(tx, observed.info.id, device) ||
+				device.deviceType.empty() || device.serialNumber != serialNumber) {
+				return false;
+			}
+
+			const auto now = Utils::Now();
+			Poco::JSON::Object state;
+			state.set("method", "signup");
+			state.set("date", now);
+			state.set("status", "completed");
+			std::ostringstream stateJson;
+			state.stringify(stateJson);
+			device.subscriber = signup.userId;
+			device.info.modified = now;
+			device.realMacAddress = signup.macAddress;
+			device.state = stateJson.str();
+
+			ProvObjects::SubscriberDevice subscriberDevice;
+			subscriberDevice.info.id = MicroServiceCreateUUID();
+			subscriberDevice.info.modified = subscriberDevice.info.created = now;
+			subscriberDevice.info.name = device.realMacAddress;
+			subscriberDevice.operatorId = signup.operatorId;
+			subscriberDevice.serialNumber = serialNumber;
+			subscriberDevice.realMacAddress = signup.macAddress;
+			subscriberDevice.locale = device.locale;
+			subscriberDevice.deviceType = device.deviceType;
+			subscriberDevice.state = device.state;
+			subscriberDevice.subscriberId = signup.userId;
+			subscriberDevice.serviceClass = serviceClass;
+
+			signup.status = "signup completed";
+			signup.serialNumber = serialNumber;
+			signup.statusCode = ProvObjects::SignupSuccess;
+			signup.completed = signup.info.modified = now;
+			signup.error = 0;
+
+			auto &subscriberDevices = storage->SubscriberDeviceDB();
+			ProvObjects::SubscriberDevice existingSubscriberDevice;
+			if (subscriberDevices.GetRecord(tx, "serialNumber", serialNumber, existingSubscriberDevice) &&
+				!subscriberDevices.DeleteRecord(tx, "id", existingSubscriberDevice.info.id)) {
+				return false;
+			}
+			if (tx.HasFailed() ||
+				!inventory.UpdateRecord(tx, "id", device.info.id, device) ||
+				!subscriberDevices.CreateRecord(tx, subscriberDevice) ||
+				!signups.UpdateRecord(tx, "id", signup.info.id, signup) ||
+				!inventory.QueueLifecycleUpdate(tx, device, device.venue) || !tx.Commit()) {
+				return false;
+			}
+
+			pending = std::move(signup);
+		} catch (const Poco::Exception &error) {
+			Logger().log(error);
+			return false;
+		}
+
+		SDK::GW::Device::SetSubscriber(serialNumber, pending.userId);
+		poco_information(Logger(), fmt::format("Completed signup for {}", serialNumber));
+		return true;
+	}
+
 	void Signup::run() {
 		Running_ = true;
 		Utils::SetThreadName("signup-mgr");
@@ -54,95 +144,27 @@ namespace OpenWifi {
 			if (!Running_)
 				break;
 
-			//  get the list of outstanding stuff and see if we have gotten the device...
-			std::lock_guard G(Mutex_);
-			for (auto &[uuid, SE] : OutstandingSignups_) {
-				if (SE.statusCode == ProvObjects::SignupStatusCodes::SignupWaitingForDevice) {
-					//  look for the device...
-					ProvObjects::InventoryTag IT;
-					auto TrySerialNumber = Utils::SerialNumberToInt(SE.macAddress);
-					for (uint i = 0; i < 4; ++i) {
-						std::string SerialNumber = Utils::IntToSerialNumber(TrySerialNumber + i);
-						if (StorageService()->InventoryDB().GetRecord("serialNumber", SerialNumber,
-																	  IT)) {
-							//  if the deviceType is empty, we know that the device has not
-							//  contacted the service yet.
-							if (IT.deviceType.empty())
-								continue;
-
-							//  We have a device type, so the device contacted us.
-							//  We must now complete the device transfer to this new subscriber and
-							//  complete the signup job.
-							IT.subscriber = SE.userId;
-							IT.info.modified = Utils::Now();
-							IT.realMacAddress = SE.macAddress;
-							if (IT.entity.empty()) {
-
-							} else {
-								// if the entity was not a subscriber entity, then we need to goto
-								// the default entity
-							}
-							Poco::JSON::Object NewState;
-							NewState.set("method", "signup");
-							NewState.set("date", Utils::Now());
-							NewState.set("status", "completed");
-							std::ostringstream OS;
-							NewState.stringify(OS);
-							IT.state = OS.str();
-							StorageService()->InventoryDB().UpdateRecord("id", IT.info.id, IT);
-
-							// we need to move this device to the SubscriberDevice DB
-							ProvObjects::SubscriberDevice SD;
-							SD.info.id = MicroServiceCreateUUID();
-							SD.info.modified = SD.info.created = Utils::Now();
-							SD.info.name = IT.realMacAddress;
-							SD.operatorId = SE.operatorId;
-							SD.serialNumber = SerialNumber;
-							SD.realMacAddress = SE.macAddress;
-							SD.locale = IT.locale;
-							SD.deviceType = IT.deviceType;
-							SD.state = OS.str();
-							SD.subscriberId = SE.userId;
-
-							poco_information(Logger(), fmt::format("Setting service class for {}",
-																   SD.serialNumber));
-							SD.serviceClass = StorageService()->ServiceClassDB().DefaultForOperator(
-								SE.operatorId);
-							poco_information(Logger(),
-											 fmt::format("Removing old device information for {}",
-														 SD.serialNumber));
-							StorageService()->SubscriberDeviceDB().DeleteRecord("serialNumber",
-																				SD.serialNumber);
-							poco_information(
-								Logger(),
-								fmt::format("Creating subscriber device for {}", SD.serialNumber));
-							StorageService()->SubscriberDeviceDB().CreateRecord(SD);
-
-							SE.status = "signup completed";
-							SE.serialNumber = SerialNumber;
-							SE.statusCode = ProvObjects::SignupStatusCodes::SignupSuccess;
-							SE.completed = Utils::Now();
-							SE.info.modified = Utils::Now();
-							SE.error = 0;
-							poco_information(
-								Logger(), fmt::format("Completed signup for {}", SD.serialNumber));
-							StorageService()->SignupDB().UpdateRecord("id", SE.info.id, SE);
-							poco_information(Logger(), fmt::format("Setting GW subscriber for {}",
-																   SD.serialNumber));
-							SDK::GW::Device::SetSubscriber(SerialNumber, IT.subscriber);
-							poco_information(Logger(),
-											 fmt::format("Success for {}", SD.serialNumber));
-							break;
-						}
+			std::lock_guard guard(Mutex_);
+			for (auto &[uuid, signup] : OutstandingSignups_) {
+				if (signup.statusCode != ProvObjects::SignupWaitingForDevice ||
+					!Utils::ValidSerialNumber(signup.macAddress)) {
+					continue;
+				}
+				const auto macAddress = signup.macAddress;
+				const auto firstSerial = Utils::SerialNumberToInt(macAddress);
+				for (uint64_t offset = 0; offset < 4; ++offset) {
+					if (CompleteSignup(Utils::IntToSerialNumber(firstSerial + offset), signup) ||
+						signup.statusCode != ProvObjects::SignupWaitingForDevice || signup.macAddress != macAddress) {
+						break;
 					}
 				}
 			}
 
-			for (auto i = begin(OutstandingSignups_); i != end(OutstandingSignups_);) {
-				if (i->second.completed != 0)
-					i = OutstandingSignups_.erase(i);
+			for (auto it = OutstandingSignups_.begin(); it != OutstandingSignups_.end();) {
+				if (it->second.completed != 0)
+					it = OutstandingSignups_.erase(it);
 				else
-					i++;
+					++it;
 			}
 		}
 	}
