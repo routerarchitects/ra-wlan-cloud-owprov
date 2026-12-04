@@ -6,11 +6,27 @@
 //	Arilia Wireless Inc.
 //
 
+#include <charconv>
+
 #include "RESTAPI_inventory_list_handler.h"
 #include "RESTAPI/RESTAPI_db_helpers.h"
 #include "StorageService.h"
+#include "framework/utils.h"
 
 namespace OpenWifi {
+	namespace {
+		void AppendWhere(std::string &Where, const std::string &Clause) {
+			if (Clause.empty()) {
+				return;
+			}
+			if (Where.empty()) {
+				Where = Clause;
+			} else {
+				Where = "(" + Where + ") AND " + Clause;
+			}
+		}
+	} // namespace
+
 	void RESTAPI_inventory_list_handler::SendList(const ProvObjects::InventoryTagVec &Tags,
 												  bool SerialOnly) {
 		Poco::JSON::Array Array;
@@ -34,104 +50,104 @@ namespace OpenWifi {
 	}
 
 	void RESTAPI_inventory_list_handler::DoGet() {
-
-		if (GetBoolParameter("orderSpec")) {
+		const bool OrderSpec = GetBoolParameter("orderSpec");
+		const bool RRMOnly = GetBoolParameter("rrmOnly");
+		std::string After;
+		std::string ModifiedAfterArg;
+		const bool HasAfter = HasParameter("after", After);
+		const bool HasModifiedAfter = HasParameter("modifiedAfter", ModifiedAfterArg);
+		const bool Keyset = HasAfter || HasModifiedAfter;
+		if (Keyset && (OrderSpec || RRMOnly || !QB_.Select.empty())) {
+			return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters,
+							  "after and modifiedAfter require an inventory listing.");
+		}
+		if (OrderSpec) {
 			return ReturnFieldList(DB_, *this);
 		}
 
-		bool SerialOnly = GetBoolParameter("serialOnly");
-		if (HasRootPrivileges()) {
-			std::string UUID;
-			std::string Arg, Arg2;
-
-			std::string OrderBy{" ORDER BY serialNumber ASC "};
-			if (HasParameter("orderBy", Arg)) {
-				if (!DB_.PrepareOrderBy(Arg, OrderBy)) {
-					return BadRequest(RESTAPI::Errors::InvalidLOrderBy);
-				}
+		if (!After.empty() && !Utils::ValidSerialNumber(After)) {
+			return BadRequest(RESTAPI::Errors::InvalidSerialNumber);
+		}
+		int64_t ModifiedAfter = 0;
+		if (HasModifiedAfter) {
+			const auto End = ModifiedAfterArg.data() + ModifiedAfterArg.size();
+			const auto Parsed = std::from_chars(ModifiedAfterArg.data(), End, ModifiedAfter);
+			if (Parsed.ec != std::errc{} || Parsed.ptr != End || ModifiedAfterArg.front() == '-') {
+				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 			}
+		}
+
+		const bool SerialOnly = GetBoolParameter("serialOnly");
+		const bool Root = HasRootPrivileges();
+		std::string OrderBy{" ORDER BY serialNumber ASC "};
+		std::string OrderByArg;
+		const bool HasOrderBy = HasParameter("orderBy", OrderByArg);
+		if (HasOrderBy && (Root || Keyset)) {
+			if (!DB_.PrepareOrderBy(OrderByArg, OrderBy) ||
+				(Keyset && Poco::toLower(OrderByArg) != "serialnumber:a")) {
+				return BadRequest(RESTAPI::Errors::InvalidLOrderBy);
+			}
+		}
+
+		auto SendPage = [&](std::string Where) {
+			if (ModifiedAfter > 0) {
+				AppendWhere(Where, DB_.OP("modified", ORM::GTE, static_cast<uint64_t>(ModifiedAfter)));
+			}
+			if (!After.empty()) {
+				AppendWhere(Where, DB_.OP("serialNumber", ORM::GT, After));
+			}
+			bool QuerySucceeded = false;
+			if (QB_.CountOnly) {
+				auto Count = DB_.Count(Where, &QuerySucceeded);
+				if (Keyset && !QuerySucceeded) {
+					return InternalError(RESTAPI::Errors::InternalError);
+				}
+				return ReturnCountOnly(Count);
+			}
+			ProvObjects::InventoryTagVec Tags;
+			DB_.GetRecords(HasAfter ? 0 : QB_.Offset, QB_.Limit, Tags, Where, OrderBy,
+						   &QuerySucceeded);
+			if (Keyset && !QuerySucceeded) {
+				return InternalError(RESTAPI::Errors::InternalError);
+			}
+			return SendList(Tags, SerialOnly);
+		};
+
+		if (Root) {
+			std::string UUID;
+			std::string Arg;
 
 			if (!QB_.Select.empty()) {
 				return ReturnRecordList<decltype(DB_)>("taglist", DB_, *this);
-			} else if (HasParameter("entity", UUID)) {
-				if (QB_.CountOnly) {
-					auto C = DB_.Count(StorageService()->InventoryDB().OP("entity", ORM::EQ, UUID));
-					return ReturnCountOnly(C);
-				}
-				ProvObjects::InventoryTagVec Tags;
-				DB_.GetRecords(QB_.Offset, QB_.Limit, Tags, DB_.OP("entity", ORM::EQ, UUID), OrderBy);
-				return SendList(Tags, SerialOnly);
+			}
+
+			std::string Where;
+			if (HasParameter("entity", UUID)) {
+				Where = DB_.OP("entity", ORM::EQ, UUID);
 			} else if (HasParameter("venue", UUID)) {
-				if (QB_.CountOnly) {
-					auto C = DB_.Count(DB_.OP("venue", ORM::EQ, UUID));
-					return ReturnCountOnly(C);
-				}
-				ProvObjects::InventoryTagVec Tags;
-				DB_.GetRecords(QB_.Offset, QB_.Limit, Tags, DB_.OP("venue", ORM::EQ, UUID), OrderBy);
-				return SendList(Tags, SerialOnly);
+				Where = DB_.OP("venue", ORM::EQ, UUID);
 			} else if (GetBoolParameter("subscribersOnly") && GetBoolParameter("unassigned")) {
-				if (QB_.CountOnly) {
-					auto C = DB_.Count(" devClass='subscriber' and subscriber='' ");
-					return ReturnCountOnly(C);
-				}
-				ProvObjects::InventoryTagVec Tags;
-				DB_.GetRecords(QB_.Offset, QB_.Limit, Tags, " devClass='subscriber' and subscriber='' ",
-							   OrderBy);
-				if (QB_.CountOnly) {
-					auto C = DB_.Count(DB_.OP("venue", ORM::EQ, UUID));
-					return ReturnCountOnly(C);
-				}
-				return SendList(Tags, SerialOnly);
+				Where = " devClass='subscriber' and subscriber='' ";
 			} else if (GetBoolParameter("subscribersOnly")) {
-				if (QB_.CountOnly) {
-					auto C = DB_.Count(" devClass='subscriber' and subscriber!='' ");
-					return ReturnCountOnly(C);
-				}
-				ProvObjects::InventoryTagVec Tags;
-				DB_.GetRecords(QB_.Offset, QB_.Limit, Tags,
-							   " devClass='subscriber' and subscriber!='' ", OrderBy);
-				return SendList(Tags, SerialOnly);
+				Where = " devClass='subscriber' and subscriber!='' ";
 			} else if (GetBoolParameter("unassigned")) {
-				if (QB_.CountOnly) {
-					std::string Empty;
-					auto C = DB_.Count(InventoryDB::OP(DB_.OP("venue", ORM::EQ, Empty), ORM::AND,
-													   DB_.OP("entity", ORM::EQ, Empty)));
-					return ReturnCountOnly(C);
-				}
-				ProvObjects::InventoryTagVec Tags;
 				std::string Empty;
-				DB_.GetRecords(QB_.Offset, QB_.Limit, Tags,
-							   InventoryDB::OP(DB_.OP("venue", ORM::EQ, Empty), ORM::AND,
-											   DB_.OP("entity", ORM::EQ, Empty)),
-							   OrderBy);
-				return SendList(Tags, SerialOnly);
+				Where = InventoryDB::OP(DB_.OP("venue", ORM::EQ, Empty), ORM::AND,
+										DB_.OP("entity", ORM::EQ, Empty));
 			} else if (HasParameter("subscriber", Arg) && !Arg.empty()) {
-				ProvObjects::InventoryTagVec Tags;
-				DB_.GetRecords(0, 100, Tags, " subscriber='" + ORM::Escape(Arg) + "'");
-				if (SerialOnly) {
-					std::vector<std::string> SerialNumbers;
-					std::transform(cbegin(Tags), cend(Tags), std::back_inserter(SerialNumbers),
-								   [](const auto &T) { return T.serialNumber; });
-					return ReturnObject("serialNumbers", SerialNumbers);
-				} else {
-					return MakeJSONObjectArray("taglist", Tags, *this);
+				Where = " subscriber='" + ORM::Escape(Arg) + "'";
+				if (!Keyset) {
+					ProvObjects::InventoryTagVec Tags;
+					DB_.GetRecords(0, 100, Tags, Where);
+					return SendList(Tags, SerialOnly);
 				}
-			} else if (QB_.CountOnly) {
-				auto C = DB_.Count();
-				return ReturnCountOnly(C);
-			} else if (GetBoolParameter("rrmOnly")) {
+			} else if (RRMOnly && !QB_.CountOnly) {
 				Types::UUIDvec_t DeviceList;
 				DB_.GetRRMDeviceList(DeviceList);
-				if (QB_.CountOnly)
-					return ReturnCountOnly(DeviceList.size());
-				else {
-					return ReturnObject("serialNumbers", DeviceList);
-				}
-			} else {
-				ProvObjects::InventoryTagVec Tags;
-				DB_.GetRecords(QB_.Offset, QB_.Limit, Tags, "", OrderBy);
-				return SendList(Tags, SerialOnly);
+				return ReturnObject("serialNumbers", DeviceList);
 			}
+
+			return SendPage(Where);
 		}
 
 		// Standard user flow:
@@ -190,17 +206,13 @@ namespace OpenWifi {
 			return SendList(Tags, SerialOnly);
 		}
 
-		// 1. Resolve order parameter
-		std::string OrderBy{" ORDER BY serialNumber ASC "};
-		std::string Arg;
-		if (HasParameter("orderBy", Arg)) {
-			if (!DB_.PrepareOrderBy(Arg, OrderBy)) {
-				return BadRequest(RESTAPI::Errors::InvalidLOrderBy);
-			}
+		if (!Keyset && HasOrderBy && !DB_.PrepareOrderBy(OrderByArg, OrderBy)) {
+			return BadRequest(RESTAPI::Errors::InvalidLOrderBy);
 		}
 
 		// 2. Retrieve requested or matching tags using parameters
 		ProvObjects::InventoryTagVec AllTags;
+		std::string Arg;
 		std::string paramUUID;
 		std::string Where;
 
@@ -243,7 +255,7 @@ namespace OpenWifi {
 				return SendList(Tags, SerialOnly);
 			}
 			Where = DB_.OP("venue", ORM::EQ, paramUUID);
-		} else if (GetBoolParameter("rrmOnly")) {
+		} else if (RRMOnly) {
 			Types::UUIDvec_t DeviceList;
 			DB_.GetRRMDeviceList(DeviceList);
 			for (const auto &id : DeviceList) {
@@ -304,7 +316,7 @@ namespace OpenWifi {
 			return SendList(SelectedTags, SerialOnly);
 		}
 
-		if (GetBoolParameter("rrmOnly")) {
+		if (RRMOnly) {
 			Types::UUIDvec_t DeviceList;
 			DB_.GetRRMDeviceList(DeviceList);
 			ProvObjects::InventoryTagVec RRMTags;
@@ -322,13 +334,6 @@ namespace OpenWifi {
 			return SendList(RRMTags, SerialOnly);
 		}
 
-		if (QB_.CountOnly) {
-			auto count = DB_.Count(FinalWhere);
-			return ReturnCountOnly(count);
-		}
-
-		ProvObjects::InventoryTagVec Tags;
-		DB_.GetRecords(QB_.Offset, QB_.Limit, Tags, FinalWhere, OrderBy);
-		return SendList(Tags, SerialOnly);
+		return SendPage(FinalWhere);
 	}
 } // namespace OpenWifi

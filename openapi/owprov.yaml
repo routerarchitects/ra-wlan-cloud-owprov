@@ -2296,6 +2296,10 @@ paths:
         - Inventory
       operationId: getInventoryTags
       summary: Retrieve a list of inventory.
+      description: >-
+        With after or modifiedAfter, results are ordered by serialNumber ascending.
+        Omit orderBy or use serialNumber:a. These parameters cannot be combined
+        with select, orderSpec=true, or rrmOnly=true.
       parameters:
         - in: query
           name: entity
@@ -2373,6 +2377,28 @@ paths:
           schema:
             type: string
             format: uuid
+          required: false
+        - in: query
+          description: >-
+            Pass the last serialNumber from the previous page to resume with the
+            next serial number. An empty value starts from the beginning. When
+            after is supplied, offset is ignored.
+          name: after
+          schema:
+            type: string
+            maxLength: 30
+            pattern: '^[0-9a-fA-F]*$'
+          required: false
+        - in: query
+          description: >-
+            A positive Unix timestamp in seconds includes records modified at or
+            after that time. Zero includes all timestamps. Reuse the same
+            modifiedAfter throughout a cursor traversal.
+          name: modifiedAfter
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
           required: false
       responses:
         200:
