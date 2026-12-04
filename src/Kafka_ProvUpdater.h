@@ -102,13 +102,11 @@ namespace OpenWifi {
 		Payload.set("timestamp", Utils::Now());
 		Payload.set("venueId", tag.venue);
 		Payload.set("deviceType", tag.deviceType);
+		Payload.set("platform", tag.platform);
 		Payload.set("entityId", entityId);
 		Payload.set("subscriberId", tag.subscriber);
 		if (event == DeviceLifecycleEvent::device_venue_updated) {
 			Payload.set("previousVenueId", previousVenueId);
-		}
-		if (event == DeviceLifecycleEvent::device_added) {
-			Payload.set("platform", tag.platform.empty() ? std::string("AP") : tag.platform);
 		}
 
 		KafkaManager()->PostMessage(KafkaTopics::DEVICE_LIFECYCLE, CanonicalSerial, Payload, true,

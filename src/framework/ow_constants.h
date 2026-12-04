@@ -699,6 +699,7 @@ namespace OpenWifi::uCentralProtocol {
 
 	static const char *SERIALNUMBER = "serialNumber";
 	static const char *COMPATIBLE = "compatible";
+	static const char *PLATFORM = "platform";
 	static const char *DISCONNECTION = "disconnection";
 	static const char *TIMESTAMP = "timestamp";
 	static const char *SYSTEM = "system";

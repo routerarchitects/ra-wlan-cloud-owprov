@@ -54,70 +54,85 @@ namespace OpenWifi {
 	}
 
 	void SignupDB::RemoveIncompleteSignups() {
-		try {
-			Types::StringVec ToDelete, TimedOut;
-			uint64_t now = Utils::Now();
-			auto F = [&](const SignupDB::RecordName &R) -> bool {
-				if (R.completed != 0)
-					return true;
-
-				if ((now - R.submitted) > Signup()->LingerPeriod()) {
-					ToDelete.emplace_back(R.info.id);
-					return true;
-				}
-
-				if ((now - R.submitted) > Signup()->GracePeriod()) {
-					TimedOut.push_back(R.info.id);
-					//  delete this temporary user
-					SDK::Sec::Subscriber::Delete(nullptr, R.userId);
-					if (R.statusCode == ProvObjects::SignupStatusCodes::SignupWaitingForDevice) {
-						ProvObjects::InventoryTag IT;
-						if (StorageService()->InventoryDB().GetRecord("serialNumber",
-																	  R.serialNumber, IT)) {
-							if (IT.devClass.empty() || IT.devClass == "any" ||
-								IT.devClass == "subscriber") {
-								try {
-									auto DeviceStatus = nlohmann::json::parse(IT.state);
-									if (DeviceStatus["method"] == "signup" &&
-										DeviceStatus["signupUUID"] == R.info.id) {
-										DeviceStatus["claimer"] = "";
-										DeviceStatus["claimerId"] = "";
-										DeviceStatus["signupUUID"] = "";
-										IT.subscriber = "";
-										IT.info.modified = Utils::Now();
-										IT.info.notes.push_back(SecurityObjects::NoteInfo{
-											.created = Utils::Now(),
-											.createdBy = "signup-bot",
-											.note = "Device release from signup process."});
-										StorageService()->InventoryDB().UpdateRecord(
-											"serialNumber", R.serialNumber, IT);
-									}
-								} catch (...) {
-								}
-							}
-						}
-					}
-					return true;
-				}
+		auto &inventory = StorageService()->InventoryDB();
+		auto releaseInventory = [&](DbTransaction &tx, const RecordName &signup) {
+			if (signup.statusCode != ProvObjects::SignupWaitingForDevice || signup.serialNumber.empty()) {
 				return true;
-			};
-
-			Iterate(F);
-
-			for (const auto &i : ToDelete)
-				DeleteRecord("id", i);
-
-			for (const auto &i : TimedOut) {
-				SignupDB::RecordName R;
-				if (GetRecord("id", i, R)) {
-					R.statusCode = ProvObjects::SignupStatusCodes::SignupTimedOut;
-					R.status = "timedOut";
-					R.info.modified = Utils::Now();
-					UpdateRecord("id", i, R);
-				}
 			}
 
-		} catch (...) {
+			ProvObjects::InventoryTag found, device;
+			if (!inventory.GetRecord(tx, "serialNumber", signup.serialNumber, found) ||
+				!inventory.GetRecordForMutation(tx, found.info.id, device)) {
+				return !tx.HasFailed();
+			}
+			if (device.serialNumber != signup.serialNumber ||
+				(!device.subscriber.empty() && device.subscriber != signup.userId) ||
+				(!device.devClass.empty() && device.devClass != "any" && device.devClass != "subscriber")) {
+				return true;
+			}
+
+			auto state = nlohmann::json::parse(device.state, nullptr, false);
+			if (!state.is_object() || state["method"] != "signup" || state["signupUUID"] != signup.info.id) {
+				return true;
+			}
+			state["claimer"] = "";
+			state["claimerId"] = "";
+			state["signupUUID"] = "";
+			device.state = state.dump();
+			device.subscriber.clear();
+			device.info.modified = Utils::Now();
+			device.info.notes.push_back(SecurityObjects::NoteInfo{
+				.created = device.info.modified,
+				.createdBy = "signup-bot",
+				.note = "Device release from signup process."});
+			return inventory.UpdateRecord(tx, "id", device.info.id, device) &&
+				   inventory.QueueLifecycleUpdate(tx, device, device.venue);
+		};
+
+		Types::StringVec toDelete;
+		const auto now = Utils::Now();
+		Iterate([&](const RecordName &record) {
+			if (record.completed != 0 || record.submitted > now) {
+				return true;
+			}
+			const auto age = now - record.submitted;
+			if (age > Signup()->LingerPeriod()) {
+				toDelete.push_back(record.info.id);
+				return true;
+			}
+			if (age <= Signup()->GracePeriod()) {
+				return true;
+			}
+
+			try {
+				auto tx = StorageService()->BeginTransaction();
+				RecordName signup;
+				if (!GetRecordForMutation(tx, record.info.id, signup) || signup.completed != 0 ||
+					signup.submitted != record.submitted) {
+					return true;
+				}
+				if (signup.statusCode != ProvObjects::SignupTimedOut) {
+					if (!releaseInventory(tx, signup)) {
+						return true;
+					}
+					signup.statusCode = ProvObjects::SignupTimedOut;
+					signup.status = "timedOut";
+					signup.info.modified = now;
+					if (!UpdateRecord(tx, "id", signup.info.id, signup)) {
+						return true;
+					}
+				}
+				if (tx.Commit()) {
+					SDK::Sec::Subscriber::Delete(nullptr, signup.userId);
+				}
+			} catch (const Poco::Exception &error) {
+				Logger().log(error);
+			}
+			return true;
+		});
+
+		for (const auto &id : toDelete) {
+			DeleteRecord("id", id);
 		}
 	}
 } // namespace OpenWifi

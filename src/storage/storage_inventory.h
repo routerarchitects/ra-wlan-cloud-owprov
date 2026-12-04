@@ -28,7 +28,8 @@ namespace OpenWifi {
 		bool CreateFromConnection(const std::string &SerialNumber,
 								  const std::string &ConnectionInfo, const std::string &DeviceType,
 								  const std::string &Locale,
-								  const bool isConnection);
+								  const bool isConnection,
+								  const std::string &Platform = "");
 
 		void InitializeSerialCache();
 		bool GetRRMDeviceList(Types::UUIDvec_t &DeviceList);
@@ -43,6 +44,10 @@ namespace OpenWifi {
 								  const std::string &inventoryId);
 		std::optional<std::string> ResolveLifecycleEntity(const ProvObjects::InventoryTag &record,
 													 DbTransaction *tx = nullptr);
+		static bool LifecycleFieldsChanged(const ProvObjects::InventoryTag &before,
+											   const ProvObjects::InventoryTag &after);
+		bool QueueLifecycleUpdate(DbTransaction &tx, const ProvObjects::InventoryTag &saved,
+								  const std::string &previousVenue);
 		[[nodiscard]] bool IsMySQL() const { return Type_ == OpenWifi::DBType::mysql; }
 
 		inline uint32_t Version() override { return 1; }

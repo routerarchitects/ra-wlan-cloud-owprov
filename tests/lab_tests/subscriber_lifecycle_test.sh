@@ -180,13 +180,12 @@ assert_events() {
              else $venueEntity != "" and .entityId == $venueEntity end) and
             .subscriberId == $saved.subscriber and
             .deviceType == $saved.deviceType and
+            .platform == $saved.platform and
             (.timestamp | type == "number" and . > 0) and
-            if $event == "device_added" then
-                .platform == $saved.platform and (has("previousVenueId") | not)
-            elif $event == "device_venue_updated" then
-                .previousVenueId == $previous and (has("platform") | not)
+            if $event == "device_venue_updated" then
+                .previousVenueId == $previous
             else
-                (has("platform") or has("previousVenueId") | not)
+                (has("previousVenueId") | not)
             end))
         ' "$work/matching" >/dev/null ||
         fail "Expected one $event matching saved inventory for $serial: $(cat "$work/matching")"

@@ -74,7 +74,7 @@ namespace OpenWifi {
 			"alter table " + TableName_ + " add column realMacAddress text",
 			"alter table " + TableName_ + " add column devClass text",
 			"alter table " + TableName_ + " add column deviceRules text",
-            "alter table " + TableName_ + " add column platform text default 'AP'",
+            "alter table " + TableName_ + " add column platform text",
             "alter table " + TableName_ + " add column imported bigint",
             "alter table " + TableName_ + " add column connected bigint",
 			"alter table " + TableName_ + " add column doNotAllowOverrides boolean"};
@@ -268,6 +268,13 @@ namespace OpenWifi {
 		return db.UpdateRecord(tx, "id", configId, config);
 	}
 
+	bool InventoryDB::LifecycleFieldsChanged(const ProvObjects::InventoryTag &before,
+												 const ProvObjects::InventoryTag &after) {
+		return before.venue != after.venue || before.entity != after.entity ||
+			   before.deviceType != after.deviceType || before.platform != after.platform ||
+			   before.subscriber != after.subscriber;
+	}
+
 	std::optional<std::string> InventoryDB::ResolveLifecycleEntity(
 		const ProvObjects::InventoryTag &record, DbTransaction *tx) {
 		if (record.venue.empty()) {
@@ -313,13 +320,29 @@ namespace OpenWifi {
 		return std::nullopt;
 	}
 
+	bool InventoryDB::QueueLifecycleUpdate(DbTransaction &tx,
+											const ProvObjects::InventoryTag &saved,
+											const std::string &previousVenue) {
+		const auto entityId = ResolveLifecycleEntity(saved, &tx);
+		if (!entityId) {
+			return false;
+		}
+		tx.AfterCommit([saved, entityId = *entityId, previousVenue]() {
+			PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated,
+										saved, entityId, previousVenue);
+		});
+		return true;
+	}
+
 	bool InventoryDB::CreateFromConnection(const std::string &SerialNumberRaw,
 										   const std::string &ConnectionInfo,
 										   const std::string &DeviceType,
 										   const std::string &Locale,
-										   const bool isConnection) {
+										   const bool isConnection,
+										   const std::string &Platform) {
 
 		const std::string SerialNumber = Poco::toLower(SerialNumberRaw);
+		const std::string NormalizedPlatform = Utils::NormalizePlatform(Platform);
 		if (!Utils::ValidSerialNumber(SerialNumber)) {
 			Logger().error(fmt::format(
 				"CreateFromConnection called with invalid serial number '{}'.", SerialNumberRaw));
@@ -427,6 +450,7 @@ namespace OpenWifi {
 							.created = Now, .createdBy = "*system", .note = "Auto discovered"});
 						NewDevice.serialNumber = SerialNumber;
 						NewDevice.deviceType = DeviceType;
+						NewDevice.platform = NormalizedPlatform;
 						NewDevice.locale = Locale;
 						nlohmann::json StateDoc;
 						StateDoc["method"] = "auto-discovery";
@@ -477,9 +501,16 @@ namespace OpenWifi {
 					}
 
 					// Device already exists, do we need to modify anything?
+					const std::string previousDeviceType = ExistingDevice.deviceType;
+					const std::string previousPlatform = ExistingDevice.platform;
+					const std::string previousVenue = ExistingDevice.venue;
 					bool modified = false;
-					if (ExistingDevice.deviceType != DeviceType) {
+					if (!DeviceType.empty() && ExistingDevice.deviceType != DeviceType) {
 						ExistingDevice.deviceType = DeviceType;
+						modified = true;
+					}
+					if (!NormalizedPlatform.empty() && ExistingDevice.platform != NormalizedPlatform) {
+						ExistingDevice.platform = NormalizedPlatform;
 						modified = true;
 					}
 
@@ -516,6 +547,16 @@ namespace OpenWifi {
 						if (!UpdateRecord(tx, "id", ExistingDevice.info.id, ExistingDevice)) {
 							Logger().error(Poco::format("Could not update %s in inventory.", SerialNumber));
 							return false;
+						}
+
+						if (ExistingDevice.deviceType != previousDeviceType ||
+							ExistingDevice.platform != previousPlatform) {
+							ProvObjects::InventoryTag saved;
+							if (!GetRecord(tx, "id", ExistingDevice.info.id, saved) ||
+								!QueueLifecycleUpdate(tx, saved, previousVenue)) {
+								return false;
+							}
+							ExistingDevice = std::move(saved);
 						}
 					}
 
