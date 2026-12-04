@@ -68,6 +68,7 @@ namespace OpenWifi {
 	bool InventoryDB::Upgrade([[maybe_unused]] uint32_t from, uint32_t &to) {
 		to = Version();
 		std::vector<std::string> Script{
+			"alter table " + TableName_ + " add column modified bigint",
 			"alter table " + TableName_ + " add column state text",
 			"alter table " + TableName_ + " add column locale varchar(16)",
 			"alter table " + TableName_ + " add column realMacAddress text",
@@ -85,6 +86,47 @@ namespace OpenWifi {
 			} catch (...) {
 			}
 		}
+
+		try {
+			auto Session = Pool_.get();
+			if (Type_ == OpenWifi::DBType::mysql) {
+				uint64_t HasIndex = 0;
+				std::string CheckIndex =
+					"SELECT COUNT(*) FROM information_schema.statistics "
+					"WHERE table_schema = DATABASE() AND table_name = ? "
+					"AND index_name = 'inventory_modified_serial_index'";
+				std::string UseTable = TableName_;
+				Session << CheckIndex,
+					Poco::Data::Keywords::into(HasIndex),
+					Poco::Data::Keywords::use(UseTable),
+					Poco::Data::Keywords::now;
+				if (HasIndex == 0) {
+					// MySQL requires a prefix for TEXT columns. This covers the full serial.
+					Session << fmt::format("CREATE INDEX inventory_modified_serial_index ON {} "
+											"(modified, serialnumber({}))",
+											TableName_, uCentralProtocol::SERIAL_NUMBER_LENGTH),
+						Poco::Data::Keywords::now;
+				}
+			} else {
+				// On PostgreSQL allow older service instances to write during the index build.
+				const auto Concurrently = Type_ == OpenWifi::DBType::pgsql ? "CONCURRENTLY " : "";
+				Session << fmt::format("CREATE INDEX {}IF NOT EXISTS inventory_modified_serial_index "
+											"ON {} (modified, serialnumber)",
+											Concurrently, TableName_),
+					Poco::Data::Keywords::now;
+			}
+		} catch (const Poco::Exception &E) {
+			Logger().error(fmt::format(
+				"InventoryDB: Failed to ensure composite index 'inventory_modified_serial_index' on '{}': {}",
+				TableName_, E.displayText()));
+			return false;
+		} catch (const std::exception &E) {
+			Logger().error(fmt::format(
+				"InventoryDB: Failed to ensure composite index 'inventory_modified_serial_index' on '{}': {}",
+				TableName_, E.what()));
+			return false;
+		}
+
 		return EnsureSerialUniqueIndex();
 	}
 
