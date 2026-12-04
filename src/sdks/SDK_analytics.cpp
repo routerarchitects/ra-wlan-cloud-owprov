@@ -24,7 +24,9 @@ namespace OpenWifi::SDK::Analytics {
 						Poco::Net::HTTPServerResponse::HTTPStatus &Status) {
 		auto API = OpenAPIRequestDelete(uSERVICE_ANALYTICS, "/api/v1/board/" + BoardId, {}, 60000);
 		Status = API.Do();
-		return Status == Poco::Net::HTTPResponse::HTTP_OK;
+		return Status == Poco::Net::HTTPResponse::HTTP_OK ||
+			   Status == Poco::Net::HTTPResponse::HTTP_NO_CONTENT ||
+			   Status == Poco::Net::HTTPResponse::HTTP_NOT_FOUND;
 	}
 
 } // namespace OpenWifi::SDK::Analytics

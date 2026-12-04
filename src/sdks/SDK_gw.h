@@ -20,8 +20,24 @@ namespace OpenWifi::SDK::GW {
 		void Refresh(RESTAPIHandler *client, const std::string &Mac, uint64_t When);
 		void PerformCommand(RESTAPIHandler *client, const std::string &Command,
 							const std::string &EndPoint, Poco::JSON::Object &CommandRequest);
+		struct ConfigureResult {
+			bool rpcAccepted = false;
+			int httpStatus = 0;
+			uint64_t commandErrorCode = 0;
+			std::string commandUUID;
+			std::string commandStatus;
+			std::string errorText;
+			Poco::JSON::Object::Ptr response;
+		};
+
 		bool Configure(RESTAPIHandler *client, const std::string &Mac,
 					   Poco::JSON::Object::Ptr &Configuration, Poco::JSON::Object::Ptr &Response);
+		ConfigureResult ConfigureWithDetails(RESTAPIHandler *client, const std::string &Mac,
+											 Poco::JSON::Object::Ptr &Configuration,
+											 uint64_t TimeoutMs = 125000);
+		bool IsDeviceConnected(RESTAPIHandler *client, const std::string &SerialNumber,
+							   bool &Connected);
+		bool DeleteCommand(RESTAPIHandler *client, const std::string &CommandUUID);
 		bool Upgrade(RESTAPIHandler *client, const std::string &Mac, uint64_t When,
 					 const std::string &ImageName, std::string &status);
 		bool Delete(RESTAPIHandler *client, const std::string &SerialNumber);

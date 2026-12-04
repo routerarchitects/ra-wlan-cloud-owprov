@@ -15,6 +15,7 @@
 #include "RESTAPI/RESTAPI_db_helpers.h"
 #include "SerialNumberCache.h"
 #include "framework/RESTAPI_utils.h"
+#include "framework/SyncSaga.h"
 #include "framework/utils.h"
 #include "sdks/SDK_analytics.h"
 #include "sdks/SDK_gw.h"
@@ -22,27 +23,82 @@
 #include <algorithm>
 
 namespace OpenWifi {
-	bool RESTAPI_sub_devices_handler::PushConfigurationToDevice(const std::string &SerialNumber) {
+	bool RESTAPI_sub_devices_handler::ComputeDeviceConfiguration(
+		const std::string &SerialNumber, Poco::JSON::Object::Ptr &Configuration) {
 		auto Device = std::make_shared<APConfig>(SerialNumber, Logger());
-		auto Configuration = Poco::makeShared<Poco::JSON::Object>();
-		Poco::JSON::Object ErrorsObj, WarningsObj;
+		Configuration = Poco::makeShared<Poco::JSON::Object>();
 		Logger().debug(Poco::format("%s: Computing configuration.", SerialNumber));
-		if (Device->Get(Configuration)) {
-			std::ostringstream OS;
-			Configuration->stringify(OS);
-			auto Response = Poco::makeShared<Poco::JSON::Object>();
-			Logger().debug(Poco::format("%s: Sending configuration push.", SerialNumber));
-			if (SDK::GW::Device::Configure(this, SerialNumber, Configuration, Response)) {
-				Logger().debug(Poco::format("%s: Sending configuration pushed.", SerialNumber));
-				return true;
-			} else {
-				Logger().debug(Poco::format("%s: Sending configuration failed.", SerialNumber));
-				return false;
-			}
-		} else {
+		if (!Device->Get(Configuration)) {
 			Logger().debug(Poco::format("%s: Configuration is bad.", SerialNumber));
 			return false;
 		}
+		return true;
+	}
+
+	bool RESTAPI_sub_devices_handler::PushConfigurationToDevice(const std::string &SerialNumber) {
+		Poco::JSON::Object::Ptr Configuration;
+		if (!ComputeDeviceConfiguration(SerialNumber, Configuration)) {
+			return false;
+		}
+		auto Response = Poco::makeShared<Poco::JSON::Object>();
+		Logger().debug(Poco::format("%s: Sending configuration push.", SerialNumber));
+		if (SDK::GW::Device::Configure(this, SerialNumber, Configuration, Response)) {
+			Logger().debug(Poco::format("%s: Sending configuration pushed.", SerialNumber));
+			return true;
+		}
+		Logger().debug(Poco::format("%s: Sending configuration failed.", SerialNumber));
+		return false;
+	}
+
+	bool RESTAPI_sub_devices_handler::PushConfigurationToDeviceForPost(
+		const std::string &SerialNumber, SDK::GW::Device::ConfigureResult &Result,
+		bool &ConfigComputeFailed) {
+		ConfigComputeFailed = false;
+		Result = {};
+		Poco::JSON::Object::Ptr Configuration;
+		if (!ComputeDeviceConfiguration(SerialNumber, Configuration)) {
+			ConfigComputeFailed = true;
+			return false;
+		}
+		Logger().debug(Poco::format("%s: Sending configuration push.", SerialNumber));
+		Result = SDK::GW::Device::ConfigureWithDetails(this, SerialNumber, Configuration, 125000);
+		if (Result.rpcAccepted) {
+			Logger().debug(Poco::format("%s: Sending configuration pushed.", SerialNumber));
+			return true;
+		}
+		Logger().warning(fmt::format(
+			"[SUBSCRIBER_DEVICE_CREATE]: Configuration push failed for serial [{}]: "
+			"httpStatus={}, commandErrorCode={}, commandStatus={}, commandUUID={}, errorText={}",
+			SerialNumber, Result.httpStatus, Result.commandErrorCode, Result.commandStatus,
+			Result.commandUUID, Result.errorText));
+		if (Result.commandStatus != "completed" && !Result.commandUUID.empty()) {
+			if (!SDK::GW::Device::DeleteCommand(nullptr, Result.commandUUID)) {
+				poco_warning(Logger(),
+							 fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to cancel pending "
+										 "command [{}] for serial [{}].",
+										 Result.commandUUID, SerialNumber));
+			}
+		}
+		return false;
+	}
+
+	void RESTAPI_sub_devices_handler::SendConfigureFailureError(
+		const SDK::GW::Device::ConfigureResult &Result, bool ConfigComputeFailed) {
+		if (ConfigComputeFailed) {
+			return BadRequest(RESTAPI::Errors::ConfigBlockInvalid);
+		}
+		if (Result.commandErrorCode == RESTAPI::Errors::DeviceIsAlreadyBusy.err_num) {
+			return BadRequest(RESTAPI::Errors::DeviceIsAlreadyBusy, Result.errorText);
+		}
+		if (Result.commandErrorCode == RESTAPI::Errors::DeviceNotConnected.err_num ||
+			Result.commandStatus == "pending") {
+			return BadRequest(RESTAPI::Errors::DeviceNotConnected, Result.errorText);
+		}
+		if (Result.commandErrorCode != 0 ||
+			Result.httpStatus == Poco::Net::HTTPResponse::HTTP_BAD_REQUEST) {
+			return BadRequest(RESTAPI::Errors::CouldNotPerformCommand, Result.errorText);
+		}
+		return InternalError(RESTAPI::Errors::CouldNotPerformCommand);
 	}
 
 	bool RESTAPI_sub_devices_handler::LoadDeviceFromBinding(ProvObjects::SubscriberDevice &device,
@@ -241,6 +297,24 @@ namespace OpenWifi {
 			beforeUpdate.deviceConfiguration != existingObject.deviceConfiguration;
 		if (hasDeviceConfigurationReferenceChange) {
 			hasUpdatedConfiguration = true;
+		}
+		return true;
+	}
+
+	bool RESTAPI_sub_devices_handler::ValidatePostConfiguration(
+		const SubscriberDeviceDB::RecordName &newObject) {
+		if (newObject.configuration.empty()) {
+			return true;
+		}
+		auto targetDeviceGroup = newObject.deviceGroup;
+		Poco::toLowerInPlace(targetDeviceGroup);
+		ProvObjects::DeviceConfiguration tempConfig{};
+		tempConfig.configuration = newObject.configuration;
+		std::vector<std::string> errors;
+		if (!ValidateConfigBlock(ConfigurationValidator::GetType(targetDeviceGroup), tempConfig,
+								 errors)) {
+			BadRequest(RESTAPI::Errors::ConfigBlockInvalid);
+			return false;
 		}
 		return true;
 	}
@@ -650,8 +724,11 @@ namespace OpenWifi {
 		ReturnObject(answer);
 	}
 
-	bool
-	RESTAPI_sub_devices_handler::StartMonitoring(const ProvObjects::SubscriberDevice &newObject) {
+	bool RESTAPI_sub_devices_handler::StartMonitoring(
+		const ProvObjects::SubscriberDevice &newObject, std::string &createdVenueId,
+		std::string &createdBoardId) {
+		createdVenueId.clear();
+		createdBoardId.clear();
 		std::string newObjectDeviceGroup = newObject.deviceGroup;
 		Poco::toLowerInPlace(newObjectDeviceGroup);
 		if (newObjectDeviceGroup != "olg" || newObject.subscriberId.empty()) {
@@ -715,28 +792,82 @@ namespace OpenWifi {
 			return false;
 		}
 
-		if (!venueDB.GetRecord("id", venueId, venueRecord)) {
-			poco_error(Logger(),
-					   fmt::format("[SUBSCRIBER_PROVISIONING]: Venue [{}] not found after "
-								   "monitoring start.",
-								   venueId));
+		Poco::Net::HTTPServerResponse::HTTPStatus stopStatus =
+			Poco::Net::HTTPServerResponse::HTTP_INTERNAL_SERVER_ERROR;
+		try {
+			auto tx = StorageService()->BeginTransaction();
+			ProvObjects::Venue lockedVenue;
+			if (!venueDB.GetRecordForMutation(tx, venueId, lockedVenue)) {
+				poco_error(Logger(),
+						   fmt::format("[SUBSCRIBER_PROVISIONING]: Venue [{}] not found after "
+									   "monitoring start.",
+									   venueId));
+				SDK::Analytics::StopMonitoring(boardId, stopStatus);
+				return false;
+			}
+			if (std::find(lockedVenue.boards.begin(), lockedVenue.boards.end(), boardId) ==
+				lockedVenue.boards.end()) {
+				lockedVenue.boards.push_back(boardId);
+				lockedVenue.info.modified = Utils::Now();
+				if (!venueDB.UpdateRecord(tx, "id", lockedVenue.info.id, lockedVenue)) {
+					poco_error(Logger(), fmt::format("[SUBSCRIBER_PROVISIONING]: Failed to persist "
+													 "board [{}] for venue [{}].",
+													 boardId, venueId));
+					SDK::Analytics::StopMonitoring(boardId, stopStatus);
+					return false;
+				}
+			}
+			if (!tx.Commit()) {
+				poco_error(Logger(), fmt::format("[SUBSCRIBER_PROVISIONING]: Failed to commit "
+												 "board [{}] for venue [{}].",
+												 boardId, venueId));
+				SDK::Analytics::StopMonitoring(boardId, stopStatus);
+				return false;
+			}
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
+			SDK::Analytics::StopMonitoring(boardId, stopStatus);
 			return false;
 		}
-		if (std::find(venueRecord.boards.begin(), venueRecord.boards.end(), boardId) !=
-			venueRecord.boards.end()) {
+
+		createdVenueId = venueId;
+		createdBoardId = boardId;
+		return true;
+	}
+
+	bool RESTAPI_sub_devices_handler::CompensateMonitoring(const std::string &venueId,
+														   const std::string &boardId) {
+		if (boardId.empty()) {
 			return true;
 		}
-
-		venueRecord.boards.push_back(boardId);
-		venueRecord.info.modified = Utils::Now();
-		if (!venueDB.UpdateRecord("id", venueRecord.info.id, venueRecord)) {
-			poco_error(Logger(), fmt::format("[SUBSCRIBER_PROVISIONING]: Failed to persist board "
-											 "[{}] for venue [{}].",
-											 boardId, venueId));
+		Poco::Net::HTTPServerResponse::HTTPStatus boardStatus =
+			Poco::Net::HTTPServerResponse::HTTP_INTERNAL_SERVER_ERROR;
+		if (!SDK::Analytics::StopMonitoring(boardId, boardStatus)) {
+			poco_error(Logger(),
+					   fmt::format("[SUBSCRIBER_PROVISIONING]: Failed to stop monitoring "
+								   "for board [{}], venue [{}], status [{}].",
+								   boardId, venueId, static_cast<int>(boardStatus)));
 			return false;
 		}
-
-		return true;
+		if (venueId.empty()) {
+			return true;
+		}
+		try {
+			auto tx = StorageService()->BeginTransaction();
+			if (!StorageService()->VenueDB().ManipulateVectorMember(
+					tx, &ProvObjects::Venue::boards, venueId, boardId, false) ||
+				!tx.Commit()) {
+				poco_error(Logger(),
+						   fmt::format("[SUBSCRIBER_PROVISIONING]: Failed to remove board [{}] "
+									   "from venue [{}] during compensation.",
+									   boardId, venueId));
+				return false;
+			}
+			return true;
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
+			return false;
+		}
 	}
 
 	bool RESTAPI_sub_devices_handler::StopMonitoring(
@@ -898,6 +1029,185 @@ namespace OpenWifi {
 		return OK();
 	}
 
+	bool RESTAPI_sub_devices_handler::CompensatePostDatabase(
+		const SubscriberDeviceDB::RecordName &createdDevice,
+		const ProvObjects::InventoryTag &preExistingInventory, bool hadPreExistingInventory,
+		const std::string &createdConfigId) {
+		try {
+			auto *storage = StorageService();
+			auto tx = storage->BeginTransaction();
+
+			ProvObjects::SubscriberDevice currentDevice;
+			if (DB_.GetRecordForMutation(tx, createdDevice.info.id, currentDevice)) {
+				if (!DB_.DeleteRecord(tx, "id", currentDevice.info.id)) {
+					return false;
+				}
+			} else if (tx.HasFailed()) {
+				return false;
+			}
+
+			auto &inventoryDB = storage->InventoryDB();
+			if (hadPreExistingInventory) {
+				ProvObjects::InventoryTag currentInventory;
+				if (inventoryDB.GetRecordForMutation(tx, preExistingInventory.info.id,
+													 currentInventory)) {
+					if (!MoveUsage(tx, storage->PolicyDB(), inventoryDB,
+								   currentInventory.managementPolicy,
+								   preExistingInventory.managementPolicy,
+								   currentInventory.info.id) ||
+						!MoveUsage(tx, storage->ConfigurationDB(), inventoryDB,
+								   currentInventory.deviceConfiguration,
+								   preExistingInventory.deviceConfiguration,
+								   currentInventory.info.id) ||
+						!inventoryDB.MovePlacement(tx, currentInventory, preExistingInventory) ||
+						!inventoryDB.UpdateRecord(tx, "id", preExistingInventory.info.id,
+												  preExistingInventory)) {
+						return false;
+					}
+					std::optional<std::string> restoredEntityId;
+					if (currentInventory.venue != preExistingInventory.venue) {
+						restoredEntityId =
+							inventoryDB.ResolveLifecycleEntity(preExistingInventory, &tx);
+					}
+					tx.AfterCommit([preExistingInventory, restoredEntityId,
+									previousVenue = currentInventory.venue]() {
+						SerialNumberCache()->AddSerialNumber(preExistingInventory.serialNumber,
+															 preExistingInventory.deviceType);
+						if (restoredEntityId) {
+							PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_venue_updated,
+														preExistingInventory, *restoredEntityId,
+														previousVenue);
+						}
+					});
+				} else if (tx.HasFailed()) {
+					return false;
+				}
+			} else {
+				ProvObjects::InventoryTag currentInventory;
+				if (inventoryDB.GetRecord(tx, "serialNumber", createdDevice.serialNumber,
+										  currentInventory)) {
+					ProvObjects::InventoryTag lockedInventory;
+					if (inventoryDB.GetRecordForMutation(tx, currentInventory.info.id,
+														 lockedInventory)) {
+						std::optional<std::string> entityId =
+							inventoryDB.ResolveLifecycleEntity(lockedInventory, &tx);
+						if (!inventoryDB.DeleteRecord(tx, "id", lockedInventory.info.id) ||
+							!inventoryDB.CleanupAssociations(tx, lockedInventory)) {
+							return false;
+						}
+						if (!lockedInventory.deviceConfiguration.empty() &&
+							lockedInventory.deviceConfiguration != createdConfigId &&
+							!inventoryDB.CleanupConfiguration(tx,
+															  lockedInventory.deviceConfiguration,
+															  lockedInventory.info.id)) {
+							return false;
+						}
+						tx.AfterCommit([lockedInventory, entityId]() {
+							SerialNumberCache()->DeleteSerialNumber(lockedInventory.serialNumber);
+							if (entityId) {
+								PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted,
+															lockedInventory, *entityId);
+							}
+						});
+					} else if (tx.HasFailed()) {
+						return false;
+					}
+				} else if (tx.HasFailed()) {
+					return false;
+				}
+			}
+
+			if (!createdConfigId.empty()) {
+				auto &configDB = storage->ConfigurationDB();
+				ProvObjects::DeviceConfiguration cfg;
+				if (configDB.GetRecordForMutation(tx, createdConfigId, cfg)) {
+					if (!configDB.DeleteRecord(tx, "id", createdConfigId)) {
+						return false;
+					}
+				} else if (tx.HasFailed()) {
+					return false;
+				}
+			}
+
+			return tx.Commit();
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
+			return false;
+		}
+	}
+
+	bool RESTAPI_sub_devices_handler::CommitPostDatabase(
+		SubscriberDeviceDB::RecordName &newObject, const ProvObjects::InventoryTag &expectedInventory,
+		const std::string &venueId, ProvObjects::InventoryTag &preExistingInventory,
+		bool &hadPreExistingInventory, std::string &createdConfigId, bool &httpResponseSent) {
+		httpResponseSent = false;
+		try {
+			// A new claim has no subscriber-device row to lock. The existing
+			// inventory row, when present, serializes claims of the same serial.
+			auto tx = StorageService()->BeginTransaction();
+			ProvObjects::InventoryTag inventory;
+			if (!LockInventory(tx, newObject.serialNumber, inventory)) {
+				InternalError(RESTAPI::Errors::RecordNotCreated);
+				httpResponseSent = true;
+				return false;
+			}
+			if (!InventoryPlacementMatches(expectedInventory, inventory)) {
+				if (IsSubscriber()) {
+					NotFound();
+				} else {
+					BadRequest(RESTAPI::Errors::StillInUse,
+							   "Inventory placement changed. Retry the request.");
+				}
+				httpResponseSent = true;
+				return false;
+			}
+
+			ProvObjects::SubscriberDevice claimed;
+			if (DB_.GetRecord(tx, "serialNumber", newObject.serialNumber, claimed)) {
+				BadRequest(RESTAPI::Errors::SerialNumberExists);
+				httpResponseSent = true;
+				return false;
+			}
+			if (tx.HasFailed()) {
+				InternalError(RESTAPI::Errors::RecordNotCreated);
+				httpResponseSent = true;
+				return false;
+			}
+
+			preExistingInventory = inventory;
+			hadPreExistingInventory = !preExistingInventory.info.id.empty();
+
+			if (IsSubscriber()) {
+				newObject.deviceType = inventory.deviceType;
+				newObject.managementPolicy = inventory.managementPolicy;
+				newObject.deviceRules = inventory.deviceRules;
+				newObject.state = inventory.state;
+				newObject.locale = inventory.locale;
+				newObject.realMacAddress = inventory.realMacAddress;
+			}
+			const bool hadInlineConfig = !newObject.configuration.empty();
+			if (!CreateConfigurationRecord(tx, newObject)) {
+				httpResponseSent = true;
+				return false;
+			}
+			if (hadInlineConfig) {
+				createdConfigId = newObject.deviceConfiguration;
+			}
+			if (!DB_.CreateRecord(tx, newObject) ||
+				!SaveInventory(tx, newObject, inventory, venueId, false) || !tx.Commit()) {
+				InternalError(RESTAPI::Errors::RecordNotCreated);
+				httpResponseSent = true;
+				return false;
+			}
+			return true;
+		} catch (const Poco::Exception &e) {
+			Logger().log(e);
+			InternalError(RESTAPI::Errors::RecordNotCreated);
+			httpResponseSent = true;
+			return false;
+		}
+	}
+
 	void RESTAPI_sub_devices_handler::DoPost() {
 		SubscriberDeviceDB::RecordName newObject = {};
 		if (!ParsePostRequest(newObject)) {
@@ -919,70 +1229,98 @@ namespace OpenWifi {
 		if (!PrepareInventoryPlacement(newObject.serialNumber, newObject.subscriberId, expectedInventory, venueId)) {
 			return;
 		}
-		ProvObjects::CreateObjectInfo(ParsedBody_, UserInfo_.userinfo, newObject.info);
-		try {
-			// A new claim has no subscriber-device row to lock. The existing
-			// inventory row, when present, serializes claims of the same serial.
-			auto tx = StorageService()->BeginTransaction();
-			ProvObjects::InventoryTag inventory;
-			if (!LockInventory(tx, newObject.serialNumber, inventory)) {
-				return InternalError(RESTAPI::Errors::RecordNotCreated);
-			}
-			if (!InventoryPlacementMatches(expectedInventory, inventory)) {
-				if (IsSubscriber()) {
-					return NotFound();
-				}
-				return BadRequest(RESTAPI::Errors::StillInUse, "Inventory placement changed. Retry the request.");
-			}
-
-			ProvObjects::SubscriberDevice claimed;
-			if (DB_.GetRecord(tx, "serialNumber", newObject.serialNumber, claimed)) {
-				return BadRequest(RESTAPI::Errors::SerialNumberExists);
-			}
-			if (tx.HasFailed()) {
-				return InternalError(RESTAPI::Errors::RecordNotCreated);
-			}
-			if (IsSubscriber()) {
-				newObject.deviceType = inventory.deviceType;
-				newObject.managementPolicy = inventory.managementPolicy;
-				newObject.deviceRules = inventory.deviceRules;
-				newObject.state = inventory.state;
-				newObject.locale = inventory.locale;
-				newObject.realMacAddress = inventory.realMacAddress;
-			}
-			if (!CreateConfigurationRecord(tx, newObject)) {
-				return;
-			}
-			if (!DB_.CreateRecord(tx, newObject) ||
-				!SaveInventory(tx, newObject, inventory, venueId, false) || !tx.Commit()) {
-				return InternalError(RESTAPI::Errors::RecordNotCreated);
-			}
-		} catch (const Poco::Exception &e) {
-			Logger().log(e);
-			return InternalError(RESTAPI::Errors::RecordNotCreated);
-		}
-
-		if (!StartMonitoring(newObject)) {
-			poco_warning(Logger(),
-						 fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to start monitoring "
-									 "for subscriber [{}], serial [{}].",
-									 newObject.subscriberId, newObject.serialNumber));
-		}
 
 		const auto shouldPushConfiguration =
-			ParsedBody_->has("configuration") && !newObject.deviceConfiguration.empty();
-		if (shouldPushConfiguration && !PushConfigurationToDevice(newObject.serialNumber)) {
-			poco_warning(Logger(), fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Configuration push "
-											   "did not converge for serial [{}]. Returning "
-											   "created record and relying on subsequent sync.",
-											   newObject.serialNumber));
+			ParsedBody_->has("configuration") && !newObject.configuration.empty();
+		if (shouldPushConfiguration) {
+			if (!ValidatePostConfiguration(newObject)) {
+				return;
+			}
+			bool connected = false;
+			if (!SDK::GW::Device::IsDeviceConnected(this, newObject.serialNumber, connected)) {
+				return InternalError(RESTAPI::Errors::InternalError);
+			}
+			if (!connected) {
+				return BadRequest(RESTAPI::Errors::DeviceNotConnected);
+			}
 		}
 
-		if (!SDK::GW::Device::SetSubscriber(this, newObject.serialNumber, newObject.subscriberId)) {
-			poco_warning(Logger(),
-						 fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to set subscriber [{}] "
-									 "on gateway for serial [{}].",
-									 newObject.subscriberId, newObject.serialNumber));
+		ProvObjects::CreateObjectInfo(ParsedBody_, UserInfo_.userinfo, newObject.info);
+		ProvObjects::InventoryTag preExistingInventory;
+		bool hadPreExistingInventory = false;
+		std::string createdConfigId;
+		bool dbResponseSent = false;
+
+		if (!shouldPushConfiguration) {
+			if (!CommitPostDatabase(newObject, expectedInventory, venueId, preExistingInventory,
+									hadPreExistingInventory, createdConfigId, dbResponseSent)) {
+				return;
+			}
+			std::string createdVenueId;
+			std::string createdBoardId;
+			if (!StartMonitoring(newObject, createdVenueId, createdBoardId)) {
+				poco_warning(Logger(),
+							 fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to start monitoring "
+										 "for subscriber [{}], serial [{}].",
+										 newObject.subscriberId, newObject.serialNumber));
+			}
+			if (!SDK::GW::Device::SetSubscriber(this, newObject.serialNumber,
+												newObject.subscriberId)) {
+				poco_warning(Logger(),
+							 fmt::format("[SUBSCRIBER_DEVICE_CREATE]: Failed to set subscriber "
+										 "[{}] on gateway for serial [{}].",
+										 newObject.subscriberId, newObject.serialNumber));
+			}
+			return ReturnSubscriberDeviceObject(newObject);
+		}
+
+		std::string createdVenueId;
+		std::string createdBoardId;
+		SDK::GW::Device::ConfigureResult configResult;
+		bool configComputeFailed = false;
+
+		SyncSaga saga(Logger(), "SUBSCRIBER_DEVICE_CREATE");
+		saga.AddStep(
+			"local-db-claim",
+			[&]() {
+				return CommitPostDatabase(newObject, expectedInventory, venueId,
+										  preExistingInventory, hadPreExistingInventory,
+										  createdConfigId, dbResponseSent);
+			},
+			[&]() {
+				return CompensatePostDatabase(newObject, preExistingInventory,
+											  hadPreExistingInventory, createdConfigId);
+			});
+		saga.AddStep(
+			"analytics-monitoring",
+			[&]() { return StartMonitoring(newObject, createdVenueId, createdBoardId); },
+			[&]() {
+				return createdBoardId.empty() ||
+					   CompensateMonitoring(createdVenueId, createdBoardId);
+			});
+		saga.AddStep(
+			"gateway-subscriber",
+			[&]() {
+				return SDK::GW::Device::SetSubscriber(this, newObject.serialNumber,
+													  newObject.subscriberId);
+			},
+			[&]() {
+				return SDK::GW::Device::SetSubscriber(nullptr, newObject.serialNumber,
+													  preExistingInventory.subscriber);
+			});
+		saga.AddStep("gateway-configure", [&]() {
+			return PushConfigurationToDeviceForPost(newObject.serialNumber, configResult,
+													configComputeFailed);
+		});
+
+		if (!saga.Execute()) {
+			if (dbResponseSent) {
+				return;
+			}
+			if (saga.FailedStep() == "gateway-configure") {
+				return SendConfigureFailureError(configResult, configComputeFailed);
+			}
+			return InternalError(RESTAPI::Errors::InternalError);
 		}
 
 		return ReturnSubscriberDeviceObject(newObject);

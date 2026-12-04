@@ -398,3 +398,73 @@ target_link_libraries(redis_cache_test PRIVATE
 
 add_test(NAME redis_cache_test COMMAND redis_cache_test)
 
+add_executable(sync_saga_test
+        tests/framework_tests/SyncSaga_test.cpp
+)
+target_link_libraries(sync_saga_test PRIVATE
+        ${Poco_LIBRARIES}
+        fmt::fmt)
+add_test(NAME sync_saga_test COMMAND sync_saga_test)
+
+add_executable(subscriber_device_post_compensation_test
+        tests/framework_tests/SubscriberDevicePostCompensation_test.cpp
+        src/RESTAPI/RESTAPI_sub_devices_handler.cpp
+        src/sdks/SDK_gw.cpp
+        src/sdks/SDK_analytics.cpp
+        src/sdks/SDK_sec.cpp
+        src/framework/OpenAPIRequests.cpp
+        src/framework/RESTAPI_Handler.cpp
+        src/framework/SubSystemServer.cpp
+        src/framework/utils.cpp
+        src/framework/ConfigurationValidator.cpp
+        src/framework/RedisCache.cpp
+        src/framework/KafkaManager.cpp
+        src/framework/EventBusManager.cpp
+        src/SerialNumberCache.cpp
+        src/APConfig.cpp
+        src/Signup.cpp
+        src/RadiusEndpointTypes/GlobalReach.cpp
+        src/RadiusEndpointTypes/Radsec.cpp
+        src/RadiusEndpointTypes/GenericRadius.cpp
+        src/StorageService.cpp
+        src/storage/storage_entity.cpp
+        src/storage/storage_policies.cpp
+        src/storage/storage_venue.cpp
+        src/storage/storage_location.cpp
+        src/storage/storage_contact.cpp
+        src/storage/storage_inventory.cpp
+        src/storage/storage_management_roles.cpp
+        src/storage/storage_configurations.cpp
+        src/storage/storage_tags.cpp
+        src/storage/storage_operataor.cpp
+        src/storage/storage_sub_devices.cpp
+        src/storage/storage_service_class.cpp
+        src/storage/storage_maps.cpp
+        src/storage/storage_signup.cpp
+        src/storage/storage_variables.cpp
+        src/storage/storage_overrides.cpp
+        src/storage/storage_op_contacts.cpp
+        src/storage/storage_op_locations.cpp
+        src/storage/storage_glblraccounts.cpp
+        src/storage/storage_glblrcerts.cpp
+        src/storage/storage_orion_accounts.cpp
+        src/storage/storage_radius_endpoints.cpp
+        src/RESTObjects/RESTAPI_ProvObjects.cpp
+        src/RESTObjects/RESTAPI_SecurityObjects.cpp
+        src/RESTObjects/RESTAPI_GWobjects.cpp
+        src/RESTObjects/RESTAPI_AnalyticsObjects.cpp
+        src/RESTObjects/RESTAPI_SubObjects.cpp
+        src/RESTObjects/RESTAPI_FMSObjects.cpp
+)
+target_link_libraries(subscriber_device_post_compensation_test PRIVATE
+        ${Poco_LIBRARIES}
+        ${MySQL_LIBRARIES}
+        CppKafka::cppkafka
+        OpenSSL::Crypto
+        OpenSSL::SSL
+        ZLIB::ZLIB
+        resolv
+        fmt::fmt)
+
+add_test(NAME subscriber_device_post_compensation_test COMMAND subscriber_device_post_compensation_test)
+
