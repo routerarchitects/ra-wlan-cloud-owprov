@@ -1,12 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
 //
 // Created by stephane bourque on 2022-02-23.
 //
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <set>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "framework/AppServiceRegistry.h"
+#include "framework/KafkaManager.h"
+#include "framework/KafkaTopics.h"
 #include "framework/MicroServiceNames.h"
 #include "framework/OpenAPIRequests.h"
 #include "framework/SubSystemServer.h"
@@ -24,28 +33,71 @@ namespace OpenWifi {
 
 		inline int Start() final {
 			InitializeCache();
+
+			{
+				std::lock_guard<std::mutex> lock(RefreshMutex_);
+				Stopping_ = false;
+				RefreshRequested_ = false;
+			}
+			RefreshThread_ = std::thread([this]() { RefreshLoop(); });
+
+			if (FirmwareEventsWatcherId_ == 0) {
+				Types::TopicNotifyFunction onFirmwareEvent =
+					[this](const std::string &, const std::string &) { RequestRefresh(); };
+				FirmwareEventsWatcherId_ = KafkaManager()->RegisterTopicWatcher(
+					KafkaTopics::FIRMWARE_EVENTS, onFirmwareEvent, KafkaConsumerType::Broadcast);
+			}
+
 			TimerCallback_ = std::make_unique<Poco::TimerCallback<DeviceTypeCache>>(
 				*this, &DeviceTypeCache::onTimer);
 			Timer_.setStartInterval(60 * 1000);				// first run in 60 seconds
-			Timer_.setPeriodicInterval(1 * 60 * 60 * 1000); // 1 hours
+			Timer_.setPeriodicInterval(1 * 60 * 60 * 1000); // 1 hour fallback
 			Timer_.start(*TimerCallback_);
 			return 0;
 		}
 
-		inline void Stop() final { Timer_.stop(); }
+		inline void Stop() final {
+			Timer_.stop();
+			if (FirmwareEventsWatcherId_ != 0) {
+				KafkaManager()->UnregisterTopicWatcher(
+					KafkaTopics::FIRMWARE_EVENTS, FirmwareEventsWatcherId_,
+					KafkaConsumerType::Broadcast);
+				FirmwareEventsWatcherId_ = 0;
+			}
+			{
+				std::lock_guard<std::mutex> lock(RefreshMutex_);
+				Stopping_ = true;
+			}
+			RefreshCV_.notify_all();
+			if (RefreshThread_.joinable()) {
+				RefreshThread_.join();
+			}
+		}
 
-		inline void onTimer([[maybe_unused]] Poco::Timer &timer) { UpdateDeviceTypes(); }
+		inline void onTimer([[maybe_unused]] Poco::Timer &timer) { RequestRefresh(); }
+
+		inline void RequestRefresh() {
+			{
+				std::lock_guard<std::mutex> lock(RefreshMutex_);
+				RefreshRequested_ = true;
+			}
+			RefreshCV_.notify_one();
+		}
 
 		inline bool IsAcceptableDeviceType(const std::string &D) const {
+			std::lock_guard<std::mutex> G(CacheMutex_);
 			return (DeviceTypes_.find(D) != DeviceTypes_.end());
-		};
+		}
+
 		inline bool AreAcceptableDeviceTypes(const Types::StringVec &S,
 											 bool WildCardAllowed = true) const {
+			std::lock_guard<std::mutex> G(CacheMutex_);
 			for (const auto &i : S) {
 				if (WildCardAllowed && i == "*") {
-					//   We allow wildcards
-				} else if (DeviceTypes_.find(i) == DeviceTypes_.end())
+					// We allow wildcards
+				} else if (DeviceTypes_.find(i) == DeviceTypes_.end()) {
 					return false;
+				}
 			}
 			return true;
 		}
@@ -53,55 +105,96 @@ namespace OpenWifi {
 	  private:
 		std::atomic_bool Initialized_ = false;
 		Poco::Timer Timer_;
+		mutable std::mutex CacheMutex_;
 		std::set<std::string> DeviceTypes_;
 		std::unique_ptr<Poco::TimerCallback<DeviceTypeCache>> TimerCallback_;
+		std::uint64_t FirmwareEventsWatcherId_ = 0;
+		std::mutex RefreshMutex_;
+		std::condition_variable RefreshCV_;
+		bool Stopping_ = false;
+		bool RefreshRequested_ = false;
+		std::thread RefreshThread_;
 
 		inline DeviceTypeCache() noexcept
 			: SubSystemServer("DeviceTypes", "DEV-TYPES", "devicetypes") {}
 
-		inline void InitializeCache() {
-			std::lock_guard G(Mutex_);
-
-			Initialized_ = true;
-			std::vector<std::string> DeviceTypes;
-			AppServiceRegistry().Get("deviceTypes", DeviceTypes);
-            std::for_each(DeviceTypes.begin(),DeviceTypes.end(),[&](const std::string &s){ DeviceTypes_.insert(s);});
+		inline void RefreshLoop() {
+			while (true) {
+				{
+					std::unique_lock<std::mutex> lock(RefreshMutex_);
+					RefreshCV_.wait(lock, [this]() { return Stopping_ || RefreshRequested_; });
+					if (Stopping_) {
+						return;
+					}
+					RefreshRequested_ = false;
+				}
+				UpdateDeviceTypes();
+			}
 		}
 
-		inline bool UpdateDeviceTypes() {
+		inline void InitializeCache() {
+			std::vector<std::string> DeviceTypes;
+			AppServiceRegistry().Get("deviceTypes", DeviceTypes);
+
+			std::lock_guard<std::mutex> G(CacheMutex_);
+			Initialized_ = true;
+			for (const auto &s : DeviceTypes) {
+				if (!s.empty()) {
+					DeviceTypes_.insert(s);
+				}
+			}
+		}
+
+		inline bool FetchDeviceTypeSet(const std::string &QueryParam,
+									   std::set<std::string> &Out) {
 			try {
 				Types::StringPairVec QueryData;
-
-				QueryData.push_back(std::make_pair("deviceSet", "true"));
+				QueryData.emplace_back(QueryParam, "true");
 				OpenAPIRequestGet Req(uSERVICE_FIRMWARE, "/api/v1/firmwares", QueryData, 10000);
 
 				auto Response = Poco::makeShared<Poco::JSON::Object>();
 				auto StatusCode = Req.Do(Response);
-				if (StatusCode == Poco::Net::HTTPResponse::HTTP_OK) {
-					if (Response->isArray("deviceTypes")) {
-						std::lock_guard G(Mutex_);
-						DeviceTypes_.clear();
-						auto Array = Response->getArray("deviceTypes");
-						for (const auto &i : *Array) {
-							// std::cout << "Adding deviceType:" << i.toString() << std::endl;
-							DeviceTypes_.insert(i.toString());
+				if (StatusCode == Poco::Net::HTTPResponse::HTTP_OK && Response &&
+					Response->isArray("deviceTypes")) {
+					auto Array = Response->getArray("deviceTypes");
+					for (const auto &i : *Array) {
+						auto Value = i.toString();
+						if (!Value.empty()) {
+							Out.insert(std::move(Value));
 						}
-						SaveCache();
-						return true;
 					}
-				} else {
+					return true;
 				}
+				poco_warning(Logger(),
+							 Poco::format("FMS %s=true query returned status %d", QueryParam,
+										  static_cast<int>(StatusCode)));
 			} catch (const Poco::Exception &E) {
 				Logger().log(E);
 			}
 			return false;
 		}
 
-		inline void SaveCache() {
-			std::lock_guard G(Mutex_);
-            std::vector<std::string>    DeviceTypes;
-            std::for_each(DeviceTypes_.begin(),DeviceTypes_.end(),[&](const std::string &s){DeviceTypes.emplace_back(s);});
-			AppServiceRegistry().Set("deviceTypes", DeviceTypes);
+		inline bool UpdateDeviceTypes() {
+			std::set<std::string> MergedTypes;
+			const bool CatalogOk = FetchDeviceTypeSet("deviceSet", MergedTypes);
+			const bool MissingOk = FetchDeviceTypeSet("missingDeviceSet", MergedTypes);
+			if (!CatalogOk && !MissingOk) {
+				return false;
+			}
+			// Do not replace the cache if only missingDeviceSet succeeded while deviceSet failed,
+			// which would temporarily drop cataloged firmware types.
+			if (!CatalogOk) {
+				return false;
+			}
+
+			std::vector<std::string> PersistedTypes;
+			{
+				std::lock_guard<std::mutex> G(CacheMutex_);
+				DeviceTypes_ = std::move(MergedTypes);
+				PersistedTypes.assign(DeviceTypes_.begin(), DeviceTypes_.end());
+			}
+			AppServiceRegistry().Set("deviceTypes", PersistedTypes);
+			return true;
 		}
 	};
 

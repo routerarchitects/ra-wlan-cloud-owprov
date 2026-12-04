@@ -36,6 +36,9 @@ namespace OpenWifi {
 			} catch (...) {
 				Registry_ = Poco::makeShared<Poco::JSON::Object>();
 			}
+			if (!Registry_) {
+				Registry_ = Poco::makeShared<Poco::JSON::Object>();
+			}
 		}
 
 		static AppServiceRegistry &instance() {
