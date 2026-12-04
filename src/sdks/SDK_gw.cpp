@@ -211,6 +211,28 @@ namespace OpenWifi::SDK::GW {
 			return false;
 		}
 
+		namespace {
+			Poco::Net::HTTPResponse::HTTPStatus
+			ExecuteConfigureRequest(RESTAPIHandler *client, const std::string &SerialNumber,
+									Poco::JSON::Object::Ptr &Configuration, uint64_t TimeoutMs,
+									Poco::JSON::Object::Ptr &Response) {
+				Poco::JSON::Object Body;
+				uint64_t now = Utils::Now();
+
+				Configuration->set("uuid", now);
+				Body.set("serialNumber", SerialNumber);
+				Body.set("UUID", now);
+				Body.set("when", 0);
+				Body.set("configuration", Configuration);
+
+				OpenWifi::OpenAPIRequestPost R(OpenWifi::uSERVICE_GATEWAY,
+											   "/api/v1/device/" + SerialNumber + "/configure", {},
+											   Body, TimeoutMs);
+
+				return R.Do(Response, client ? client->UserInfo_.webtoken.access_token_ : "");
+			}
+		} // namespace
+
 		bool Delete(RESTAPIHandler *client, const std::string &SerialNumber) {
 			OpenWifi::OpenAPIRequestDelete R(OpenWifi::uSERVICE_GATEWAY,
 											 "/api/v1/device/" + SerialNumber, {}, 10000);
@@ -222,26 +244,69 @@ namespace OpenWifi::SDK::GW {
 				   ResponseStatus == Poco::Net::HTTPResponse::HTTP_NOT_FOUND;
 		}
 
-		bool Configure(RESTAPIHandler *client, const std::string &SerialNumber,
-					   Poco::JSON::Object::Ptr &Configuration, Poco::JSON::Object::Ptr &Response) {
-
-			Poco::JSON::Object Body;
-
-			Poco::JSON::Parser P;
-			uint64_t now = Utils::Now();
-
-			Configuration->set("uuid", now);
-			Body.set("serialNumber", SerialNumber);
-			Body.set("UUID", now);
-			Body.set("when", 0);
-			Body.set("configuration", Configuration);
-
-			OpenWifi::OpenAPIRequestPost R(OpenWifi::uSERVICE_GATEWAY,
-										   "/api/v1/device/" + SerialNumber + "/configure", {},
-										   Body, 60000);
-
-			auto ResponseStatus =
+		bool IsDeviceConnected(RESTAPIHandler *client, const std::string &SerialNumber,
+							   bool &Connected) {
+			Connected = false;
+			OpenWifi::OpenAPIRequestGet R(OpenWifi::uSERVICE_GATEWAY,
+										  "/api/v1/device/" + SerialNumber + "/status", {}, 10000);
+			Poco::JSON::Object::Ptr Response;
+			const auto ResponseStatus =
 				R.Do(Response, client ? client->UserInfo_.webtoken.access_token_ : "");
+			if (ResponseStatus == Poco::Net::HTTPResponse::HTTP_NOT_FOUND) {
+				Connected = false;
+				return true;
+			}
+			if (ResponseStatus != Poco::Net::HTTPResponse::HTTP_OK || !Response ||
+				!Response->has("connected")) {
+				return false;
+			}
+			Connected = Response->getValue<bool>("connected");
+			return true;
+		}
+
+		bool DeleteCommand(RESTAPIHandler *client, const std::string &CommandUUID) {
+			if (CommandUUID.empty())
+				return true;
+			OpenWifi::OpenAPIRequestDelete R(OpenWifi::uSERVICE_GATEWAY,
+											 "/api/v1/command/" + CommandUUID, {}, 10000);
+			const auto ResponseStatus =
+				R.Do(client ? client->UserInfo_.webtoken.access_token_ : "");
+			return ResponseStatus == Poco::Net::HTTPResponse::HTTP_OK ||
+				   ResponseStatus == Poco::Net::HTTPResponse::HTTP_NO_CONTENT ||
+				   ResponseStatus == Poco::Net::HTTPResponse::HTTP_NOT_FOUND;
+		}
+
+		ConfigureResult ConfigureWithDetails(RESTAPIHandler *client, const std::string &SerialNumber,
+											 Poco::JSON::Object::Ptr &Configuration,
+											 uint64_t TimeoutMs) {
+			ConfigureResult Result;
+			const auto ResponseStatus = ExecuteConfigureRequest(client, SerialNumber, Configuration,
+																TimeoutMs, Result.response);
+			Result.httpStatus = static_cast<int>(ResponseStatus);
+			if (Result.response) {
+				if (Result.response->has("UUID"))
+					Result.commandUUID = Result.response->get("UUID").toString();
+				if (Result.response->has("status"))
+					Result.commandStatus = Result.response->get("status").toString();
+				if (Result.response->has("errorCode"))
+					Result.commandErrorCode = Result.response->getValue<uint64_t>("errorCode");
+				else if (Result.response->has("ErrorCode"))
+					Result.commandErrorCode = Result.response->getValue<uint64_t>("ErrorCode");
+				if (Result.response->has("errorText"))
+					Result.errorText = Result.response->get("errorText").toString();
+				else if (Result.response->has("ErrorDescription"))
+					Result.errorText = Result.response->get("ErrorDescription").toString();
+			}
+			Result.rpcAccepted =
+				(ResponseStatus == Poco::Net::HTTPResponse::HTTP_OK &&
+				 Result.commandErrorCode == 0 && Result.commandStatus == "completed");
+			return Result;
+		}
+
+		bool Configure(RESTAPIHandler *client, const std::string &Mac,
+					   Poco::JSON::Object::Ptr &Configuration, Poco::JSON::Object::Ptr &Response) {
+			const auto ResponseStatus =
+				ExecuteConfigureRequest(client, Mac, Configuration, 60000, Response);
 			if (ResponseStatus == Poco::Net::HTTPResponse::HTTP_OK) {
 				std::ostringstream os;
 				Poco::JSON::Stringifier::stringify(Response, os);

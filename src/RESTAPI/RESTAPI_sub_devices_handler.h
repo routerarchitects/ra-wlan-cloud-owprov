@@ -5,6 +5,7 @@
 #pragma once
 #include "StorageService.h"
 #include "framework/RESTAPI_Handler.h"
+#include "sdks/SDK_gw.h"
 
 namespace OpenWifi {
 	class RESTAPI_sub_devices_handler : public RESTAPIHandler {
@@ -24,12 +25,32 @@ namespace OpenWifi {
 		};
 
 	  private:
+		bool ComputeDeviceConfiguration(const std::string &SerialNumber,
+										Poco::JSON::Object::Ptr &Configuration);
 		bool PushConfigurationToDevice(const std::string &SerialNumber);
+		bool PushConfigurationToDeviceForPost(const std::string &SerialNumber,
+											   SDK::GW::Device::ConfigureResult &Result,
+											   bool &ConfigComputeFailed);
+		void SendConfigureFailureError(const SDK::GW::Device::ConfigureResult &Result,
+									   bool ConfigComputeFailed);
 		bool LoadDeviceFromBinding(ProvObjects::SubscriberDevice &device, bool allowSerialLookup);
 		bool ValidateDeleteRequest(const std::string &deviceIdOrSerial,
 								   ProvObjects::SubscriberDevice &device);
-		bool StartMonitoring(const ProvObjects::SubscriberDevice &newObject);
+		bool ValidatePostConfiguration(const SubscriberDeviceDB::RecordName &newObject);
+		bool StartMonitoring(const ProvObjects::SubscriberDevice &newObject,
+							 std::string &createdVenueId, std::string &createdBoardId);
 		bool StopMonitoring(const ProvObjects::SubscriberDevice &existingObject);
+		bool CompensateMonitoring(const std::string &venueId, const std::string &boardId);
+		bool CommitPostDatabase(SubscriberDeviceDB::RecordName &newObject,
+								const ProvObjects::InventoryTag &expectedInventory,
+								const std::string &venueId,
+								ProvObjects::InventoryTag &preExistingInventory,
+								bool &hadPreExistingInventory, std::string &createdConfigId,
+								bool &httpResponseSent);
+		bool CompensatePostDatabase(const SubscriberDeviceDB::RecordName &createdDevice,
+									const ProvObjects::InventoryTag &preExistingInventory,
+									bool hadPreExistingInventory,
+									const std::string &createdConfigId);
 		bool ParsePutRequest(const std::string &uuid,
 							 SubscriberDeviceDB::RecordName &existingObject,
 							 SubscriberDeviceDB::RecordName &updateObject);
