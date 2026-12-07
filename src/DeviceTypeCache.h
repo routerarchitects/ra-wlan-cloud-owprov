@@ -185,12 +185,52 @@ namespace OpenWifi {
 			return false;
 		}
 
+		inline bool FetchUnifiedDeviceTypeCatalog(std::set<std::string> &Out) {
+			try {
+				Types::StringPairVec QueryData;
+				QueryData.emplace_back("deviceTypeCatalog", "true");
+				OpenAPIRequestGet Req(uSERVICE_FIRMWARE, "/api/v1/firmwares", QueryData, 10000);
+
+				auto Response = Poco::makeShared<Poco::JSON::Object>();
+				auto StatusCode = Req.Do(Response);
+				if (StatusCode == Poco::Net::HTTPResponse::HTTP_OK && Response &&
+					Response->isArray("deviceTypes")) {
+					auto Array = Response->getArray("deviceTypes");
+					for (const auto &item : *Array) {
+						if (item.type() != typeid(Poco::JSON::Object::Ptr)) {
+							poco_warning(Logger(), "FMS deviceTypeCatalog entry is not an object");
+							return false;
+						}
+						auto Entry = item.extract<Poco::JSON::Object::Ptr>();
+						if (!Entry || !Entry->has("deviceType") || !Entry->get("deviceType").isString()) {
+							poco_warning(Logger(), "FMS deviceTypeCatalog entry missing string deviceType");
+							return false;
+						}
+						auto Value = Entry->get("deviceType").toString();
+						if (!Value.empty()) {
+							Out.insert(std::move(Value));
+						}
+					}
+					return true;
+				}
+				poco_debug(Logger(),
+						   Poco::format("FMS deviceTypeCatalog=true query returned status %d",
+										static_cast<int>(StatusCode)));
+			} catch (const Poco::Exception &E) {
+				Logger().log(E);
+			}
+			return false;
+		}
+
 		inline bool UpdateDeviceTypes() {
 			std::set<std::string> MergedTypes;
-			const bool CatalogOk = FetchDeviceTypeSet("deviceSet", MergedTypes);
-			const bool MissingOk = FetchDeviceTypeSet("missingDeviceSet", MergedTypes);
-			if (!CatalogOk || !MissingOk) {
-				return false;
+			if (!FetchUnifiedDeviceTypeCatalog(MergedTypes)) {
+				MergedTypes.clear();
+				const bool CatalogOk = FetchDeviceTypeSet("deviceSet", MergedTypes);
+				const bool MissingOk = FetchDeviceTypeSet("missingDeviceSet", MergedTypes);
+				if (!CatalogOk || !MissingOk) {
+					return false;
+				}
 			}
 
 			std::vector<std::string> PersistedTypes;
