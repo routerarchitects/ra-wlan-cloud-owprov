@@ -399,3 +399,17 @@ target_link_libraries(redis_cache_test PRIVATE
 
 add_test(NAME redis_cache_test COMMAND redis_cache_test)
 
+add_executable(auth_client_test
+        tests/framework_tests/AuthClient_test.cpp
+        src/framework/AuthClient.cpp
+        src/framework/RedisCache.cpp
+        src/RESTObjects/RESTAPI_SecurityObjects.cpp
+)
+target_link_libraries(auth_client_test PRIVATE
+        ${Poco_LIBRARIES}
+        OpenSSL::Crypto
+        OpenSSL::SSL
+        fmt::fmt)
+
+add_test(NAME auth_client_test COMMAND auth_client_test)
+

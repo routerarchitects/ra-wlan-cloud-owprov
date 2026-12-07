@@ -261,6 +261,7 @@ namespace OpenWifi {
 						(void)Redis->DeleteRaw(CacheKey);
 						return false;
 					}
+					UInfo.webtoken.access_token_ = SessionToken;
 					Expired = false;
 					return true;
 				}
