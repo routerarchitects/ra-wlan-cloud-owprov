@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -96,18 +99,18 @@ namespace OpenWifi {
 		return false;
 	}
 
-	bool VenueDB::EvaluateDeviceRules(const std::string &id, ProvObjects::DeviceRules &Rules) {
+	bool VenueDB::EvaluateDeviceRules(const std::string &id, ProvObjects::DeviceRules &Rules, ORM::ReadErrors Errors) {
 		ProvObjects::Venue V;
-		if (GetRecord("id", id, V)) {
+		if (GetRecord("id", id, V, Errors)) {
 			if (!Storage::ApplyRules(V.deviceRules, Rules))
 				return true;
 
 			if (!V.parent.empty()) {
-				return EvaluateDeviceRules(V.parent, Rules);
+				return EvaluateDeviceRules(V.parent, Rules, Errors);
 			}
 
 			if (!V.entity.empty()) {
-				return StorageService()->EntityDB().EvaluateDeviceRules(V.entity, Rules);
+				return StorageService()->EntityDB().EvaluateDeviceRules(V.entity, Rules, Errors);
 			}
 		}
 		Storage::ApplyConfigRules(Rules);

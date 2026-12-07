@@ -593,7 +593,59 @@ namespace {
 		Check(ExtractSerials(p2.body, true) == std::vector<std::string>({"001122335504"}),
 			  "Scoped page 2 must return 5504 and skip entOther 5503");
 
+		// A global inventory read role can authorize a listing without assigning
+		// any visible entities or venues.
+		role.entity.clear();
+		Check(roleDb.UpdateRecord("id", roleId, role), "Create a global read role");
+		AuthCache::GetInstance()->Clear();
+		for (const std::string query : {"countOnly=true", "countOnly=true&serialOnly=true"}) {
+			auto empty = InvokeInventoryGet("/api/v1/inventory?" + query, false, "scoped-token");
+			Check(empty.status == Poco::Net::HTTPResponse::HTTP_OK &&
+					  empty.body->getValue<uint64_t>("count") == 0,
+				  "An authorized empty scope returns a numeric zero count");
+		}
+		auto emptyList = InvokeInventoryGet("/api/v1/inventory", false, "scoped-token");
+		auto emptySerials = InvokeInventoryGet("/api/v1/inventory?serialOnly=true", false, "scoped-token");
+		Check(ExtractSerials(emptyList.body, false).empty() &&
+				  ExtractSerials(emptySerials.body, true).empty(), "Empty lists retain their existing fields");
+
+		auto session = StorageService()->Pool().get();
+		for (const std::string table : {"roles", "policies"}) {
+			AuthCache::GetInstance()->Clear();
+			session << "ALTER TABLE " + table + " RENAME TO failed_lookup", Poco::Data::Keywords::now;
+			auto failed = InvokeInventoryGet("/api/v1/inventory?countOnly=true", false, "scoped-token");
+			session << "ALTER TABLE failed_lookup RENAME TO " + table, Poco::Data::Keywords::now;
+			Check(failed.status == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR,
+				  "Failed role or policy reads must fail closed with 500");
+		}
+
 		gMockTokenValid = false;
+	}
+
+	void TestKeysetCanonicalizesCursor() {
+		ClearInventoryTable();
+		auto &db = StorageService()->InventoryDB();
+		Check(db.CreateRecord(MakeTag("aabb00000001", 100)), "Seed first cursor record");
+		Check(db.CreateRecord(MakeTag("aabb00000002", 100)), "Seed second cursor record");
+		auto page = InvokeInventoryGet("/api/v1/inventory?after=AABB00000001&limit=1&serialOnly=true");
+		Check(page.status == Poco::Net::HTTPResponse::HTTP_OK &&
+				  ExtractSerials(page.body, true) == std::vector<std::string>{"aabb00000002"},
+			  "Uppercase cursor must resume after the canonical lowercase serial");
+	}
+
+	void TestInventoryQueryFailure() {
+		auto session = StorageService()->Pool().get();
+		session << "ALTER TABLE inventory RENAME TO inventory_unavailable", Poco::Data::Keywords::now;
+		for (const std::string query : {"limit=2", "countOnly=true", "offset=1&limit=2",
+									   "after=&limit=2", "modifiedAfter=100", "subscriber=test",
+									   "select=001122335501"}) {
+			auto result = InvokeInventoryGet("/api/v1/inventory?" + query);
+			Check(result.status == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR,
+				  "Inventory database failure must return 500 for " + query);
+		}
+		session << "ALTER TABLE inventory_unavailable RENAME TO inventory", Poco::Data::Keywords::now;
+		Check(InvokeInventoryGet("/api/v1/inventory?limit=2").status ==
+				  Poco::Net::HTTPResponse::HTTP_OK, "Inventory must recover after the database recovers");
 	}
 
 } // namespace
@@ -611,6 +663,8 @@ int main() {
 		TestModifiedAfterDeltaAndCombinedAfter();
 		TestOffsetLimitAndFiltersCompatibility();
 		TestScopedNonRootDeltaAndAfter();
+		TestKeysetCanonicalizesCursor();
+		TestInventoryQueryFailure();
 	} catch (const std::exception &e) {
 		std::cerr << "TEST FAILURE: " << e.what() << '\n';
 		exitCode = EXIT_FAILURE;

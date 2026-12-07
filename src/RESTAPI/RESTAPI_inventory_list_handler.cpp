@@ -43,7 +43,7 @@ namespace OpenWifi {
 				Poco::JSON::Object O;
 				i.to_json(O);
 				if (QB_.AdditionalInfo)
-					AddExtendedInfo(i, O);
+					AddExtendedInfo<ORM::ReadErrors::Propagate>(i, O);
 				Array.add(O);
 			}
 		}
@@ -74,6 +74,7 @@ namespace OpenWifi {
 		if (!After.empty() && !Utils::ValidSerialNumber(After)) {
 			return BadRequest(RESTAPI::Errors::InvalidSerialNumber);
 		}
+		Poco::toLowerInPlace(After);
 		int64_t ModifiedAfter = 0;
 		if (HasModifiedAfter) {
 			const auto End = ModifiedAfterArg.data() + ModifiedAfterArg.size();
@@ -85,6 +86,12 @@ namespace OpenWifi {
 
 		const bool SerialOnly = GetBoolParameter("serialOnly");
 		const bool Root = HasRootPrivileges();
+		constexpr auto ReadErrors = ORM::ReadErrors::Propagate;
+		auto SendEmpty = [&]() {
+			if (QB_.CountOnly)
+				return ReturnCountOnly(0);
+			return SendList({}, SerialOnly);
+		};
 		std::string OrderBy{" ORDER BY serialNumber ASC "};
 		std::string OrderByArg;
 		const bool HasOrderBy = HasParameter("orderBy", OrderByArg);
@@ -105,7 +112,7 @@ namespace OpenWifi {
 			bool QuerySucceeded = false;
 			if (QB_.CountOnly) {
 				auto Count = DB_.Count(Where, &QuerySucceeded);
-				if (Keyset && !QuerySucceeded) {
+				if (!QuerySucceeded) {
 					return InternalError(RESTAPI::Errors::InternalError);
 				}
 				return ReturnCountOnly(Count);
@@ -113,7 +120,7 @@ namespace OpenWifi {
 			ProvObjects::InventoryTagVec Tags;
 			DB_.GetRecords(HasAfter ? 0 : QB_.Offset, QB_.Limit, Tags, Where, OrderBy,
 						   &QuerySucceeded);
-			if (Keyset && !QuerySucceeded) {
+			if (!QuerySucceeded) {
 				return InternalError(RESTAPI::Errors::InternalError);
 			}
 			return SendList(Tags, SerialOnly);
@@ -144,12 +151,15 @@ namespace OpenWifi {
 				Where = " subscriber='" + ORM::Escape(Arg) + "'";
 				if (!Keyset) {
 					ProvObjects::InventoryTagVec Tags;
-					DB_.GetRecords(0, 100, Tags, Where);
+					bool QuerySucceeded = false;
+					DB_.GetRecords(0, 100, Tags, Where, "", &QuerySucceeded);
+					if (!QuerySucceeded)
+						return InternalError(RESTAPI::Errors::InternalError);
 					return SendList(Tags, SerialOnly);
 				}
 			} else if (RRMOnly && !QB_.CountOnly) {
 				Types::UUIDvec_t DeviceList;
-				DB_.GetRRMDeviceList(DeviceList);
+				DB_.GetRRMDeviceList(DeviceList, ReadErrors);
 				return ReturnObject("serialNumbers", DeviceList);
 			}
 
@@ -164,7 +174,7 @@ namespace OpenWifi {
 		auto RoleAllowsDeviceRead = [&](const ProvObjects::ManagementRole &role) {
 			ProvObjects::ManagementPolicy Policy;
 			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-				if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
+				if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy, ReadErrors)) {
 					return false;
 				}
 				AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
@@ -190,7 +200,7 @@ namespace OpenWifi {
 					if (RoleAllowsDeviceRead(role)) {
 						AllowedEntities.insert(role.entity);
 						ProvObjects::Entity EntRec;
-						if (StorageService()->EntityDB().GetRecord("id", role.entity, EntRec)) {
+						if (StorageService()->EntityDB().GetRecord("id", role.entity, EntRec, ReadErrors)) {
 							for (const auto &vId : EntRec.venues) {
 								if (!DeniedVenues.count(vId)) {
 									AllowedVenues.insert(vId);
@@ -208,8 +218,7 @@ namespace OpenWifi {
 		}
 
 		if (AllowedEntities.empty() && AllowedVenues.empty()) {
-			ProvObjects::InventoryTagVec Tags;
-			return SendList(Tags, SerialOnly);
+			return SendEmpty();
 		}
 
 		if (!Keyset && HasOrderBy && !DB_.PrepareOrderBy(OrderByArg, OrderBy)) {
@@ -217,7 +226,6 @@ namespace OpenWifi {
 		}
 
 		// 2. Retrieve requested or matching tags using parameters
-		ProvObjects::InventoryTagVec AllTags;
 		std::string Arg;
 		std::string paramUUID;
 		std::string Where;
@@ -233,43 +241,31 @@ namespace OpenWifi {
 			Where = " subscriber='" + ORM::Escape(Arg) + "'";
 		} else if (HasParameter("entity", paramUUID)) {
 			if (!AllowedEntities.count(paramUUID)) {
-				ProvObjects::InventoryTagVec Tags;
-				return SendList(Tags, SerialOnly);
+				return SendEmpty();
 			}
 			Where = DB_.OP("entity", ORM::EQ, paramUUID);
 		} else if (HasParameter("operatorId", paramUUID) || HasParameter("operator", paramUUID)) {
 			std::string TargetEntId = paramUUID;
 			ProvObjects::Entity E;
-			if (StorageService()->EntityDB().GetRecord("operatorId", paramUUID, E)) {
+			if (StorageService()->EntityDB().GetRecord("operatorId", paramUUID, E, ReadErrors)) {
 				TargetEntId = E.info.id;
-			} else if (StorageService()->EntityDB().GetRecord("id", paramUUID, E)) {
+			} else if (StorageService()->EntityDB().GetRecord("id", paramUUID, E, ReadErrors)) {
 				TargetEntId = E.info.id;
 			} else {
 				ProvObjects::Operator O;
-				if (StorageService()->OperatorDB().GetRecord("id", paramUUID, O) && !O.entityId.empty()) {
+				if (StorageService()->OperatorDB().GetRecord("id", paramUUID, O, ReadErrors) && !O.entityId.empty()) {
 					TargetEntId = O.entityId;
 				}
 			}
 			if (!AllowedEntities.count(TargetEntId)) {
-				ProvObjects::InventoryTagVec Tags;
-				return SendList(Tags, SerialOnly);
+				return SendEmpty();
 			}
 			Where = DB_.OP("entity", ORM::EQ, TargetEntId);
 		} else if (HasParameter("venue", paramUUID)) {
 			if (!AllowedVenues.count(paramUUID)) {
-				ProvObjects::InventoryTagVec Tags;
-				return SendList(Tags, SerialOnly);
+				return SendEmpty();
 			}
 			Where = DB_.OP("venue", ORM::EQ, paramUUID);
-		} else if (RRMOnly) {
-			Types::UUIDvec_t DeviceList;
-			DB_.GetRRMDeviceList(DeviceList);
-			for (const auto &id : DeviceList) {
-				ProvObjects::InventoryTag tag;
-				if (DB_.GetRecord("id", id, tag) || DB_.GetRecord(RESTAPI::Protocol::SERIALNUMBER, id, tag)) {
-					AllTags.push_back(tag);
-				}
-			}
 		}
 
 		// Build SQL scope condition for non-ROOT users
@@ -310,7 +306,7 @@ namespace OpenWifi {
 			ProvObjects::InventoryTagVec SelectedTags;
 			for (const auto &id : QB_.Select) {
 				ProvObjects::InventoryTag tag;
-				if (DB_.GetRecord("id", id, tag)) {
+				if (DB_.GetRecord("id", id, tag, ReadErrors)) {
 					if (AllowedEntities.count(tag.entity) || AllowedVenues.count(tag.venue)) {
 						SelectedTags.push_back(tag);
 					}
@@ -324,11 +320,12 @@ namespace OpenWifi {
 
 		if (RRMOnly) {
 			Types::UUIDvec_t DeviceList;
-			DB_.GetRRMDeviceList(DeviceList);
+			DB_.GetRRMDeviceList(DeviceList, ReadErrors);
 			ProvObjects::InventoryTagVec RRMTags;
 			for (const auto &id : DeviceList) {
 				ProvObjects::InventoryTag tag;
-				if (DB_.GetRecord("id", id, tag) || DB_.GetRecord(RESTAPI::Protocol::SERIALNUMBER, id, tag)) {
+				if (DB_.GetRecord("id", id, tag, ReadErrors) ||
+					DB_.GetRecord(RESTAPI::Protocol::SERIALNUMBER, id, tag, ReadErrors)) {
 					if (AllowedEntities.count(tag.entity) || AllowedVenues.count(tag.venue)) {
 						RRMTags.push_back(tag);
 					}

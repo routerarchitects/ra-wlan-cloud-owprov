@@ -34,7 +34,7 @@ namespace OpenWifi {
 		std::string SerialNumber = GetBinding(RESTAPI::Protocol::SERIALNUMBER, "");
 		poco_debug(Logger(), fmt::format("{}: Retrieving inventory information.", SerialNumber));
 		if (SerialNumber.empty() ||
-			!DB_.GetRecord(RESTAPI::Protocol::SERIALNUMBER, SerialNumber, Existing)) {
+			!DB_.GetRecord(RESTAPI::Protocol::SERIALNUMBER, SerialNumber, Existing, ORM::ReadErrors::Propagate)) {
 			return NotFound();
 		}
 		poco_debug(Logger(), fmt::format("{},{}: Retrieving inventory information.",
@@ -129,7 +129,7 @@ namespace OpenWifi {
 			}
 			return ReturnObject(Answer);
 		} else if (QB_.AdditionalInfo) {
-			AddExtendedInfo(Existing, Answer);
+			AddExtendedInfo<ORM::ReadErrors::Propagate>(Existing, Answer);
 		}
 		Existing.to_json(Answer);
 		ReturnObject(Answer);

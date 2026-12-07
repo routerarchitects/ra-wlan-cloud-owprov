@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+# Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 cmake_minimum_required(VERSION 3.13)
 project(owprov VERSION 1.0.0)
 
@@ -431,6 +434,9 @@ add_executable(device_type_cache_integration_test
         src/StorageService.cpp
         src/RESTAPI/RESTAPI_configurations_handler.cpp
         src/RESTAPI/RESTAPI_inventory_handler.cpp
+        src/RESTAPI/RESTAPI_entity_handler.cpp
+        src/RESTAPI/RESTAPI_venue_handler.cpp
+        src/JobController.cpp
         src/RESTObjects/RESTAPI_ProvObjects.cpp
         src/RESTObjects/RESTAPI_SecurityObjects.cpp
         src/RESTObjects/RESTAPI_GWobjects.cpp

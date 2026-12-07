@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 //
 // Created by stephane bourque on 2022-10-25.
 //
@@ -87,7 +90,7 @@ namespace OpenWifi {
 		auto CheckRolePolicy = [&](const ProvObjects::ManagementRole &role) -> bool {
 			ProvObjects::ManagementPolicy Policy;
 			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-				if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
+				if (!ReadAuthorizationRecord(StorageService()->PolicyDB(), "id", role.managementPolicy, Policy)) {
 					Logger_.information(fmt::format("AUTH_DEBUG: Policy ID '{}' not found in DB", role.managementPolicy));
 					return false;
 				}
@@ -222,7 +225,7 @@ namespace OpenWifi {
 		auto CheckRolePolicy = [&](const ProvObjects::ManagementRole &role) -> bool {
 			ProvObjects::ManagementPolicy Policy;
 			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-				if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
+				if (!ReadAuthorizationRecord(StorageService()->PolicyDB(), "id", role.managementPolicy, Policy)) {
 					Logger_.information(fmt::format("AUTH_DEBUG: Policy ID '{}' not found in DB", role.managementPolicy));
 					return false;
 				}
@@ -255,9 +258,9 @@ namespace OpenWifi {
 				if (role.entity == TargetEntity && (role.venue.empty() || role.venue == "")) {
 					std::set<std::string> AllowedVenues;
 					ProvObjects::Entity EntRec;
-					if (StorageService()->EntityDB().GetRecord("id", role.entity, EntRec)) {
+					if (ReadAuthorizationRecord(StorageService()->EntityDB(), "id", role.entity, EntRec)) {
 						for (const auto &vId : EntRec.venues) {
-							GetDescendantVenues(vId, AllowedVenues);
+							GetDescendantVenues(vId, AllowedVenues, AuthorizationReadErrors_);
 						}
 					}
 					if (AllowedVenues.find(TargetVenue) != AllowedVenues.end()) {
@@ -334,14 +337,14 @@ namespace OpenWifi {
 		if (HasBoundObjectId) {
 			if (Path.find("/api/v1/entity") != std::string::npos) {
 				ProvObjects::Entity E;
-				if (StorageService()->EntityDB().GetRecord("id", Id, E)) {
+				if (ReadAuthorizationRecord(StorageService()->EntityDB(), "id", Id, E)) {
 					TargetEntity = Id;
 					return true;
 				}
 				return false;
 			} else if (Path.find("/api/v1/venue") != std::string::npos) {
 				ProvObjects::Venue V;
-				if (StorageService()->VenueDB().GetRecord("id", Id, V)) {
+				if (ReadAuthorizationRecord(StorageService()->VenueDB(), "id", Id, V)) {
 					TargetVenue = Id;
 					TargetEntity = V.entity;
 					return true;
@@ -349,24 +352,24 @@ namespace OpenWifi {
 				return false;
 			} else if (Path.find("/api/v1/inventory") != std::string::npos) {
 				ProvObjects::InventoryTag T;
-				if (StorageService()->InventoryDB().GetRecord("id", Id, T) ||
-					StorageService()->InventoryDB().GetRecord(RESTAPI::Protocol::SERIALNUMBER, Id,
+				if (ReadAuthorizationRecord(StorageService()->InventoryDB(), "id", Id, T) ||
+					ReadAuthorizationRecord(StorageService()->InventoryDB(), RESTAPI::Protocol::SERIALNUMBER, Id,
 															  T)) {
 					InventoryAuthorizationSnapshot_ = T;
 					TargetEntity = T.entity;
 					TargetVenue = T.venue;
 					if (TargetEntity.empty() && !TargetVenue.empty()) {
 						ProvObjects::Venue V;
-						if (StorageService()->VenueDB().GetRecord("id", TargetVenue, V)) {
+						if (ReadAuthorizationRecord(StorageService()->VenueDB(), "id", TargetVenue, V)) {
 							TargetEntity = V.entity;
 						}
 					}
 					if (TargetEntity.empty() && !T.subscriber.empty()) {
 						ProvObjects::SignupEntry SE;
-						if (StorageService()->SignupDB().GetRecord("userid", T.subscriber, SE) ||
-							StorageService()->SignupDB().GetRecord("id", T.subscriber, SE)) {
+						if (ReadAuthorizationRecord(StorageService()->SignupDB(), "userid", T.subscriber, SE) ||
+							ReadAuthorizationRecord(StorageService()->SignupDB(), "id", T.subscriber, SE)) {
 							ProvObjects::Operator O;
-							if (StorageService()->OperatorDB().GetRecord("id", SE.operatorId, O)) {
+							if (ReadAuthorizationRecord(StorageService()->OperatorDB(), "id", SE.operatorId, O)) {
 								TargetEntity = O.entityId;
 							}
 						}
@@ -377,17 +380,17 @@ namespace OpenWifi {
 				}
 				// Fallback to SubscriberDeviceDB if device is in sub_devices
 				ProvObjects::SubscriberDevice SD;
-				if (StorageService()->SubscriberDeviceDB().GetRecord("id", Id, SD) ||
-					StorageService()->SubscriberDeviceDB().GetRecord("serialNumber", Id, SD)) {
+				if (ReadAuthorizationRecord(StorageService()->SubscriberDeviceDB(), "id", Id, SD) ||
+					ReadAuthorizationRecord(StorageService()->SubscriberDeviceDB(), "serialNumber", Id, SD)) {
 					if (!SD.operatorId.empty()) {
 						ProvObjects::Operator O;
-						if (StorageService()->OperatorDB().GetRecord("id", SD.operatorId, O)) {
+						if (ReadAuthorizationRecord(StorageService()->OperatorDB(), "id", SD.operatorId, O)) {
 							TargetEntity = O.entityId;
 							return true;
 						}
 						ProvObjects::Entity E;
-						if (StorageService()->EntityDB().GetRecord("operatorId", SD.operatorId, E) ||
-							StorageService()->EntityDB().GetRecord("id", SD.operatorId, E)) {
+						if (ReadAuthorizationRecord(StorageService()->EntityDB(), "operatorId", SD.operatorId, E) ||
+							ReadAuthorizationRecord(StorageService()->EntityDB(), "id", SD.operatorId, E)) {
 							TargetEntity = E.info.id;
 							return true;
 						}
@@ -572,8 +575,8 @@ namespace OpenWifi {
 				QueryOperator = value;
 			else if (name == "subscriberId" || name == "signupUUID") {
 				ProvObjects::SignupEntry SE;
-				if (StorageService()->SignupDB().GetRecord("userid", value, SE) ||
-					StorageService()->SignupDB().GetRecord("id", value, SE)) {
+				if (ReadAuthorizationRecord(StorageService()->SignupDB(), "userid", value, SE) ||
+					ReadAuthorizationRecord(StorageService()->SignupDB(), "id", value, SE)) {
 					QueryOperator = SE.operatorId;
 				}
 			}
@@ -673,9 +676,9 @@ namespace OpenWifi {
 		// ----------------------------------------------------------------
 		if (!CandidateVenue.empty()) {
 			ProvObjects::Venue V;
-			if (StorageService()->VenueDB().GetRecord("id", CandidateVenue, V)) {
+			if (ReadAuthorizationRecord(StorageService()->VenueDB(), "id", CandidateVenue, V)) {
 				TargetVenue = CandidateVenue;
-				TargetEntity = V.entity.empty() ? FindParentEntity(V) : V.entity;
+				TargetEntity = V.entity.empty() ? FindParentEntity(V, AuthorizationReadErrors_) : V.entity;
 				if (!CandidateEntity.empty() && TargetEntity != CandidateEntity) {
 					SetScopeError(fmt::format(
 						"Target scope mismatch: venue '{}' belongs to entity '{}', not '{}'.",
@@ -689,7 +692,7 @@ namespace OpenWifi {
 
 		if (!CandidateEntity.empty()) {
 			ProvObjects::Entity E;
-			if (StorageService()->EntityDB().GetRecord("id", CandidateEntity, E)) {
+			if (ReadAuthorizationRecord(StorageService()->EntityDB(), "id", CandidateEntity, E)) {
 				TargetEntity = CandidateEntity;
 				return true;
 			}
@@ -699,26 +702,26 @@ namespace OpenWifi {
 		if (!CandidateOperator.empty()) {
 			Logger_.information(fmt::format("RESOLVE_DEBUG: Resolving CandidateOperator='{}'", CandidateOperator));
 			ProvObjects::Entity E;
-			if (StorageService()->EntityDB().GetRecord("operatorId", CandidateOperator, E)) {
+			if (ReadAuthorizationRecord(StorageService()->EntityDB(), "operatorId", CandidateOperator, E)) {
 				TargetEntity = E.info.id;
 				Logger_.information(fmt::format("RESOLVE_DEBUG: Found Entity by operatorId, TargetEntity='{}'", TargetEntity));
 				return true;
 			}
-			if (StorageService()->EntityDB().GetRecord("id", CandidateOperator, E)) {
+			if (ReadAuthorizationRecord(StorageService()->EntityDB(), "id", CandidateOperator, E)) {
 				TargetEntity = E.info.id;
 				Logger_.information(fmt::format("RESOLVE_DEBUG: Found Entity by id, TargetEntity='{}'", TargetEntity));
 				return true;
 			}
 			ProvObjects::Operator O;
-			if (StorageService()->OperatorDB().GetRecord("id", CandidateOperator, O) ||
-				StorageService()->OperatorDB().GetRecord("registrationId", CandidateOperator, O)) {
+			if (ReadAuthorizationRecord(StorageService()->OperatorDB(), "id", CandidateOperator, O) ||
+				ReadAuthorizationRecord(StorageService()->OperatorDB(), "registrationId", CandidateOperator, O)) {
 				Logger_.information(fmt::format("RESOLVE_DEBUG: Found Operator id='{}' registrationId='{}' entityId='{}'", O.info.id, O.registrationId, O.entityId));
-				if (!O.entityId.empty() && StorageService()->EntityDB().Exists("id", O.entityId)) {
+				if (!O.entityId.empty() && ReadAuthorizationRecord(StorageService()->EntityDB(), "id", O.entityId, E)) {
 					TargetEntity = O.entityId;
 					Logger_.information(fmt::format("RESOLVE_DEBUG: Resolved TargetEntity='{}' from O.entityId", TargetEntity));
 					return true;
 				}
-				if (StorageService()->EntityDB().GetRecord("operatorId", O.info.id, E)) {
+				if (ReadAuthorizationRecord(StorageService()->EntityDB(), "operatorId", O.info.id, E)) {
 					TargetEntity = E.info.id;
 					Logger_.information(fmt::format("RESOLVE_DEBUG: Resolved TargetEntity='{}' from EntityDB.operatorId", TargetEntity));
 					return true;
@@ -999,7 +1002,7 @@ namespace OpenWifi {
 	bool RESTAPIHandler::FindAllUserRoles(const std::string &userId,
 										  std::vector<ProvObjects::ManagementRole> &Roles) {
 		if (!AuthCache::GetInstance()->GetUserRoles(userId, Roles)) {
-			StorageService()->RolesDB().Iterate([&](const ProvObjects::ManagementRole &role) {
+			const bool ReadRoles = StorageService()->RolesDB().Iterate([&](const ProvObjects::ManagementRole &role) {
 				for (const auto &user : role.users) {
 					if (user == userId) {
 						Roles.push_back(role);
@@ -1007,7 +1010,9 @@ namespace OpenWifi {
 					}
 				}
 				return true;
-			});
+			}, "", AuthorizationReadErrors_);
+			if (!ReadRoles && AuthorizationReadErrors_ == ORM::ReadErrors::Propagate)
+				throw ORM::ReadFailure();
 			if (!Roles.empty()) {
 				AuthCache::GetInstance()->SetUserRoles(userId, Roles);
 			}
@@ -1051,12 +1056,13 @@ namespace OpenWifi {
 		}
 	}
 
-	void RESTAPIHandler::GetDescendantVenues(const std::string &id, std::set<std::string> &venues) {
+	void RESTAPIHandler::GetDescendantVenues(const std::string &id, std::set<std::string> &venues,
+											   ORM::ReadErrors Errors) {
 		venues.insert(id);
 		ProvObjects::Venue V;
-		if (StorageService()->VenueDB().GetRecord("id", id, V)) {
+		if (StorageService()->VenueDB().GetRecord("id", id, V, Errors)) {
 			for (const auto &child : V.children) {
-				GetDescendantVenues(child, venues);
+				GetDescendantVenues(child, venues, Errors);
 			}
 		}
 	}

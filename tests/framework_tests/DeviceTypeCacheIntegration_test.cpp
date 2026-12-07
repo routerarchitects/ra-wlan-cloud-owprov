@@ -40,6 +40,10 @@
 #include "AutoDiscovery.h"
 #include "RESTAPI/RESTAPI_configurations_handler.h"
 #include "RESTAPI/RESTAPI_inventory_handler.h"
+#include "RESTAPI/RESTAPI_entity_handler.h"
+#include "RESTAPI/RESTAPI_venue_handler.h"
+#include "UI_Prov_WebSocketNotifications.h"
+#include "sdks/SDK_fms.h"
 #include "SerialNumberCache.h"
 #include "Signup.h"
 #include "StorageService.h"
@@ -118,6 +122,9 @@ namespace OpenWifi {
 
 	namespace SDK {
 		namespace GW::Device {
+			bool Reboot(const std::string &, uint64_t) { return true; }
+			bool Upgrade(RESTAPIHandler *, const std::string &, uint64_t, const std::string &,
+						 std::string &) { return true; }
 			bool Configure(RESTAPIHandler *, const std::string &, Poco::JSON::Object::Ptr &,
 						   Poco::JSON::Object::Ptr &) {
 				return true;
@@ -137,6 +144,15 @@ namespace OpenWifi {
 				return true;
 			}
 		} // namespace GW::Device
+
+		namespace FMS::Firmware {
+			bool GetFirmware(const std::string &, const std::string &, FMSObjects::Firmware &) {
+				return false;
+			}
+			bool GetDeviceTypeFirmwares(const std::string &, std::vector<FMSObjects::Firmware> &) {
+				return false;
+			}
+		}
 
 		namespace Sec {
 			namespace User {
@@ -174,6 +190,14 @@ namespace OpenWifi {
 			}
 		} // namespace Analytics
 	} // namespace SDK
+
+	void RegisterJobTypes() {}
+
+	namespace ProvWebSocketNotifications {
+		void VenueFWUpgradeCompletion(const std::string &, VenueFWUpgradeList_t &) {}
+		void VenueConfigUpdateCompletion(const std::string &, ConfigUpdateList_t &) {}
+		void VenueRebootCompletion(const std::string &, VenueRebootList_t &) {}
+	}
 
 	bool AuthClient::IsAuthorized(const std::string &, SecurityObjects::UserInfoAndPolicy &,
 								  std::uint64_t, bool &, bool &, bool) {
@@ -218,6 +242,8 @@ namespace {
 		std::mutex mutex;
 		std::vector<std::string> deviceSetTypes{"edgecore_eap101"};
 		std::vector<std::string> missingDeviceSetTypes{"discovered_ap_x1"};
+		std::atomic<bool> failDeviceSet{false};
+		std::atomic<bool> failMissingDeviceSet{false};
 		std::atomic<int> deviceSetRequests{0};
 		std::atomic<int> missingDeviceSetRequests{0};
 	};
@@ -257,6 +283,13 @@ namespace {
 					state_.missingDeviceSetRequests.fetch_add(1);
 					types = state_.missingDeviceSetTypes;
 				}
+			}
+
+			if ((hasDeviceSet && state_.failDeviceSet.load()) ||
+				(hasMissingDeviceSet && state_.failMissingDeviceSet.load())) {
+				response.setStatus(Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE);
+				response.send() << "{}";
+				return;
 			}
 
 			Poco::JSON::Object body;
@@ -361,6 +394,39 @@ namespace {
 			  "AreAcceptableDeviceTypes must reject removed/unknown types");
 	}
 
+	void TestFailedRefreshPreservesCacheAndRetries(MockFmsState &fms) {
+		auto checkFailure = [&](std::atomic<bool> &failQuery, const std::string &oldCatalogType,
+								const std::string &oldDiscoveredType, const std::string &nextType) {
+			{
+				std::lock_guard<std::mutex> lock(fms.mutex);
+				fms.deviceSetTypes = {"replacement_catalog"};
+				fms.missingDeviceSetTypes = {nextType};
+			}
+			failQuery = true;
+			const int before = fms.missingDeviceSetRequests.load();
+			DispatchFirmwareEvent(R"({"eventType":"discovered_catalog_changed"})");
+			Check(WaitUntil([&]() { return fms.missingDeviceSetRequests.load() >= before + 2; }),
+				  "failed refresh must retry without a second event");
+			Check(DeviceTypeCache()->AreAcceptableDeviceTypes({oldCatalogType, oldDiscoveredType}) &&
+					  !DeviceTypeCache()->IsAcceptableDeviceType(nextType),
+				  "failed refresh must keep the last complete cache");
+			failQuery = false;
+			Check(WaitUntil([&]() { return DeviceTypeCache()->IsAcceptableDeviceType(nextType); }),
+				  "retry must load the discovered type after FMS recovers");
+		};
+
+		checkFailure(fms.failMissingDeviceSet, "edgecore_eap101", "discovered_sw_y2", "next_discovery");
+		checkFailure(fms.failDeviceSet, "replacement_catalog", "next_discovery", "later_discovery");
+		{
+			std::lock_guard<std::mutex> lock(fms.mutex);
+			fms.deviceSetTypes = {"edgecore_eap101"};
+			fms.missingDeviceSetTypes = {"discovered_sw_y2"};
+		}
+		DispatchFirmwareEvent(R"({"eventType":"discovered_catalog_changed"})");
+		Check(WaitUntil([&]() { return DeviceTypeCache()->IsAcceptableDeviceType("discovered_sw_y2"); }),
+			  "discovery-only event must refresh the cache");
+	}
+
 	class FakeHTTPServerResponse : public Poco::Net::HTTPServerResponse {
 	  public:
 		void sendContinue() override {}
@@ -432,6 +498,66 @@ namespace {
 			*responseBody = response.BodyString();
 		}
 		return response.getStatus();
+	}
+
+	template <typename Handler>
+	void CheckLookupFailure(const std::string &table, const std::string &path,
+							const std::string &binding, const std::string &existing,
+							const std::string &missing) {
+		using Status = Poco::Net::HTTPResponse;
+		auto get = [&](const std::string &id) {
+			return InvokeHandler<Handler>("GET", path + id, {{binding, id}}, "");
+		};
+		Check(get(existing) == Status::HTTP_OK, table + " existing record must return 200");
+		Check(get(missing) == Status::HTTP_NOT_FOUND, table + " missing record must return 404");
+
+		auto session = StorageService()->Pool().get();
+		session << "ALTER TABLE " + table + " RENAME TO unavailable", Poco::Data::Keywords::now;
+		const auto failed = get(missing);
+		session << "ALTER TABLE unavailable RENAME TO " + table, Poco::Data::Keywords::now;
+		Check(failed == Status::HTTP_INTERNAL_SERVER_ERROR, table + " failed query must return 500");
+		Check(get(existing) == Status::HTTP_OK && get(missing) == Status::HTTP_NOT_FOUND,
+			  table + " lookup status must recover when the database recovers");
+	}
+
+	void TestRecordLookupStatuses() {
+		const std::string missing = MicroServiceCreateUUID();
+		ProvObjects::Entity entity;
+		entity.info.id = MicroServiceCreateUUID();
+		entity.info.name = "lookup entity";
+		Check(StorageService()->EntityDB().CreateRecord(entity), "Seed lookup entity");
+
+		ProvObjects::Venue venue;
+		venue.info.id = MicroServiceCreateUUID();
+		venue.info.name = "lookup venue";
+		venue.entity = entity.info.id;
+		Check(StorageService()->VenueDB().CreateRecord(venue), "Seed lookup venue");
+
+		ProvObjects::InventoryTag device;
+		device.info.id = MicroServiceCreateUUID();
+		device.info.name = "lookup inventory";
+		device.serialNumber = "aabb00000001";
+		device.entity = entity.info.id;
+		Check(StorageService()->InventoryDB().CreateRecord(device), "Seed lookup inventory");
+
+		CheckLookupFailure<RESTAPI_entity_handler>("entities", "/api/v1/entity/", "uuid",
+												   entity.info.id, missing);
+		CheckLookupFailure<RESTAPI_venue_handler>("venues", "/api/v1/venue/", "uuid",
+												  venue.info.id, missing);
+		CheckLookupFailure<RESTAPI_inventory_handler>("inventory", "/api/v1/inventory/", "serialnumber",
+													  device.serialNumber, "aabb00000002");
+
+		StorageService()->Pool().shutdown();
+		using Status = Poco::Net::HTTPResponse;
+		Check(InvokeHandler<RESTAPI_entity_handler>("GET", "/api/v1/entity/" + missing,
+				  {{"uuid", missing}}, "") == Status::HTTP_INTERNAL_SERVER_ERROR,
+			  "Entity lookup with an unavailable pool must return 500");
+		Check(InvokeHandler<RESTAPI_venue_handler>("GET", "/api/v1/venue/" + missing,
+				  {{"uuid", missing}}, "") == Status::HTTP_INTERNAL_SERVER_ERROR,
+			  "Venue lookup with an unavailable pool must return 500");
+		Check(InvokeHandler<RESTAPI_inventory_handler>("GET", "/api/v1/inventory/aabb00000002",
+				  {{"serialnumber", "aabb00000002"}}, "") == Status::HTTP_INTERNAL_SERVER_ERROR,
+			  "Inventory lookup with an unavailable pool must return 500");
 	}
 
 	void TestRestEndpointsAcceptDiscoveredAndRejectUnknownTypes(MockFmsState &fms) {
@@ -509,14 +635,14 @@ namespace {
 			Check(!createdConfigUuid.empty(), "created configuration must return id");
 		}
 
-		// 3. New model discovered in FMS missingDeviceSet -> firmware_events refresh ->
-		//    inventory PUT and configuration PUT immediately accept it, while unknown still fails.
+		// 3. A discovery-only event refreshes FMS missingDeviceSet so a newly discovered type is accepted.
+		//    Inventory and configuration PUT accept it after refresh.
 		{
 			std::lock_guard<std::mutex> lock(fms.mutex);
 			fms.missingDeviceSetTypes.push_back("discovered_ap_x1");
 		}
 		const int beforeDeviceSet = fms.deviceSetRequests.load();
-		DispatchFirmwareEvent(R"({"event":"firmware_uploaded","deviceType":"edgecore_eap101"})");
+		DispatchFirmwareEvent(R"({"eventType":"discovered_catalog_changed"})");
 		Check(WaitUntil([&]() {
 				  return fms.deviceSetRequests.load() > beforeDeviceSet &&
 						 DeviceTypeCache()->IsAcceptableDeviceType("discovered_ap_x1");
@@ -600,7 +726,9 @@ int main() {
 	try {
 		TestKafkaFirmwareEventRefreshesAndMergesDeviceSets(fmsState);
 		TestFirmwareDeleteEventRemovesDeletedTypes(fmsState);
+		TestFailedRefreshPreservesCacheAndRetries(fmsState);
 		TestRestEndpointsAcceptDiscoveredAndRejectUnknownTypes(fmsState);
+		TestRecordLookupStatuses();
 	} catch (const std::exception &error) {
 		std::cerr << "TEST FAILURE: " << error.what() << '\n';
 		result = EXIT_FAILURE;

@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+     Copyright (c) 2025 Infernet Systems Pvt Ltd -->
+
 # Device lifecycle Kafka events
 
 OWPROV publishes one device per message on `device_lifecycle`. The message key and
@@ -56,3 +59,31 @@ On startup, the consistency check clears inventory references to missing
 venues, entities, locations, and contacts, and normalizes legacy RRM rules.
 Each committed inventory repair updates the modification timestamp and emits
 `device_venue_updated` with the current inventory values.
+
+## Inventory reconciliation reads
+
+A full scan starts with `GET /api/v1/inventory?limit=N`. The next page
+uses the last returned serial number as `after`. A delta scan also sends
+the same inclusive `modifiedAfter` on every page. The server returns
+`500` on a database failure, including on the first page. Consumers
+advance the cursor after each successful page and the watermark after
+the full scan succeeds.
+[OWPROV #159](https://github.com/routerarchitects/ra-wlan-cloud-owprov/issues/159) ·
+[Common Mods PR #37](https://github.com/routerarchitects/ow-common-mods/pull/37) ·
+[FMS PR #29](https://github.com/routerarchitects/mango-fms/pull/29)
+
+An authorized point lookup returns `404` for an absent inventory, venue,
+or entity record. Database failures return `500`, including failures while
+resolving access. Existing RBAC denials still apply. An authorized delegated
+count with no visible devices returns `{"count":0}`.
+[OWPROV #162](https://github.com/routerarchitects/ra-wlan-cloud-owprov/issues/162) ·
+[OWPROV #163](https://github.com/routerarchitects/ra-wlan-cloud-owprov/issues/163)
+
+Mango FMS checks the discovered device-type set from committed inventory
+on its catalog polling interval. It publishes `discovered_catalog_changed`
+on `firmware_events` when membership changes. OWPROV refreshes both
+`deviceSet` and `missingDeviceSet` on that event and on firmware changes.
+A failed fetch preserves the last complete set. The worker retries up to
+three times with delays of 250 ms, 500 ms, and 1 second. The hourly refresh
+remains available for missed notifications.
+[FMS PR #29](https://github.com/routerarchitects/mango-fms/pull/29)

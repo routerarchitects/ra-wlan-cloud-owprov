@@ -639,20 +639,20 @@ namespace OpenWifi {
 	}
 
 	bool InventoryDB::EvaluateDeviceSerialNumberRules(const std::string &serialNumber,
-													  ProvObjects::DeviceRules &Rules) {
+													  ProvObjects::DeviceRules &Rules, ORM::ReadErrors Errors) {
 		ProvObjects::InventoryTag T;
-		if (GetRecord("serialNumber", serialNumber, T))
-			return EvaluateDeviceRules(T, Rules);
+		if (GetRecord("serialNumber", serialNumber, T, Errors))
+			return EvaluateDeviceRules(T, Rules, Errors);
 		return false;
 	}
 
 	bool InventoryDB::EvaluateDeviceRules(const ProvObjects::InventoryTag &T,
-										  ProvObjects::DeviceRules &Rules) {
+										  ProvObjects::DeviceRules &Rules, ORM::ReadErrors Errors) {
 		Rules = T.deviceRules;
 		if (!T.venue.empty())
-			return StorageService()->VenueDB().EvaluateDeviceRules(T.venue, Rules);
+			return StorageService()->VenueDB().EvaluateDeviceRules(T.venue, Rules, Errors);
 		if (!T.entity.empty())
-			return StorageService()->EntityDB().EvaluateDeviceRules(T.venue, Rules);
+			return StorageService()->EntityDB().EvaluateDeviceRules(T.venue, Rules, Errors);
 		return Storage::ApplyConfigRules(Rules);
 	}
 
@@ -664,13 +664,13 @@ namespace OpenWifi {
 		Iterate(F);
 	}
 
-	bool InventoryDB::GetRRMDeviceList(Types::UUIDvec_t &DeviceList) {
+	bool InventoryDB::GetRRMDeviceList(Types::UUIDvec_t &DeviceList, ORM::ReadErrors Errors) {
 		// get a local copy of the cache - this could be expensive.
 		auto C = SerialNumberCache()->GetCacheCopy();
 
 		for (const auto &SerialNumber : C) {
 			ProvObjects::DeviceRules Rules;
-			if (EvaluateDeviceSerialNumberRules(SerialNumber, Rules)) {
+			if (EvaluateDeviceSerialNumberRules(SerialNumber, Rules, Errors)) {
 				if (Rules.rrm != "no" && Rules.rrm != "inherit")
 					DeviceList.push_back(SerialNumber);
 			}

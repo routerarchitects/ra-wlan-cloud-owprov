@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -25,7 +28,7 @@ namespace OpenWifi {
 		virtual ~VenueDB(){};
 		bool GetByIP(const std::string &IP, std::string &uuid);
 		bool Upgrade(uint32_t from, uint32_t &to) override;
-		bool EvaluateDeviceRules(const std::string &id, ProvObjects::DeviceRules &Rules);
+		bool EvaluateDeviceRules(const std::string &id, ProvObjects::DeviceRules &Rules, ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
         bool DoesVenueNameAlreadyExist(const std::string &name, const std::string &entity_uuid, const std::string &parent_uuid);
 
 	  private:

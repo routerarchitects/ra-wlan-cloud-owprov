@@ -38,11 +38,11 @@ namespace OpenWifi {
 								  const std::string &Platform = "");
 
 		void InitializeSerialCache();
-		bool GetRRMDeviceList(Types::UUIDvec_t &DeviceList);
+		bool GetRRMDeviceList(Types::UUIDvec_t &DeviceList, ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
 
 		bool EvaluateDeviceIDRules(const std::string &id, ProvObjects::DeviceRules &Rules);
 		bool EvaluateDeviceSerialNumberRules(const std::string &serialNumber,
-											 ProvObjects::DeviceRules &Rules);
+											 ProvObjects::DeviceRules &Rules, ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
 		bool MovePlacement(DbTransaction &tx, const ProvObjects::InventoryTag &before,
 						   const ProvObjects::InventoryTag &after);
 		bool CleanupAssociations(DbTransaction &tx, const ProvObjects::InventoryTag &record);
@@ -67,6 +67,6 @@ namespace OpenWifi {
 	  private:
 		bool EnsureSerialUniqueIndex();
 		bool EvaluateDeviceRules(const ProvObjects::InventoryTag &T,
-								 ProvObjects::DeviceRules &Rules);
+								 ProvObjects::DeviceRules &Rules, ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
 	};
 } // namespace OpenWifi

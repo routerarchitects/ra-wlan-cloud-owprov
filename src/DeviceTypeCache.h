@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <set>
@@ -105,7 +105,6 @@ namespace OpenWifi {
 		}
 
 	  private:
-		std::atomic_bool Initialized_ = false;
 		Poco::Timer Timer_;
 		mutable std::mutex CacheMutex_;
 		std::set<std::string> DeviceTypes_;
@@ -121,16 +120,23 @@ namespace OpenWifi {
 			: SubSystemServer("DeviceTypes", "DEV-TYPES", "devicetypes") {}
 
 		inline void RefreshLoop() {
-			while (true) {
-				{
-					std::unique_lock<std::mutex> lock(RefreshMutex_);
-					RefreshCV_.wait(lock, [this]() { return Stopping_ || RefreshRequested_; });
-					if (Stopping_) {
-						return;
-					}
+			constexpr auto InitialDelay = std::chrono::milliseconds(250);
+			constexpr unsigned MaxRetries = 3;
+			std::unique_lock<std::mutex> lock(RefreshMutex_);
+			while (!Stopping_) {
+				RefreshCV_.wait(lock, [this]() { return Stopping_ || RefreshRequested_; });
+				for (unsigned Attempt = 0; !Stopping_; ++Attempt) {
 					RefreshRequested_ = false;
+					lock.unlock();
+					const bool Updated = UpdateDeviceTypes();
+					lock.lock();
+					if (Updated || Attempt == MaxRetries) {
+						break;
+					}
+					// Coalesce incoming notifications into the retry without bypassing the delay.
+					RefreshCV_.wait_for(lock, InitialDelay * (1u << Attempt),
+										[this]() { return Stopping_; });
 				}
-				UpdateDeviceTypes();
 			}
 		}
 
@@ -139,7 +145,6 @@ namespace OpenWifi {
 			AppServiceRegistry().Get("deviceTypes", DeviceTypes);
 
 			std::lock_guard<std::mutex> G(CacheMutex_);
-			Initialized_ = true;
 			for (const auto &s : DeviceTypes) {
 				if (!s.empty()) {
 					DeviceTypes_.insert(s);
@@ -160,6 +165,10 @@ namespace OpenWifi {
 					Response->isArray("deviceTypes")) {
 					auto Array = Response->getArray("deviceTypes");
 					for (const auto &i : *Array) {
+						if (!i.isString()) {
+							poco_warning(Logger(), "FMS deviceTypes array contains a non-string value");
+							return false;
+						}
 						auto Value = i.toString();
 						if (!Value.empty()) {
 							Out.insert(std::move(Value));
@@ -180,12 +189,7 @@ namespace OpenWifi {
 			std::set<std::string> MergedTypes;
 			const bool CatalogOk = FetchDeviceTypeSet("deviceSet", MergedTypes);
 			const bool MissingOk = FetchDeviceTypeSet("missingDeviceSet", MergedTypes);
-			if (!CatalogOk && !MissingOk) {
-				return false;
-			}
-			// Do not replace the cache if only missingDeviceSet succeeded while deviceSet failed,
-			// which would temporarily drop cataloged firmware types.
-			if (!CatalogOk) {
+			if (!CatalogOk || !MissingOk) {
 				return false;
 			}
 

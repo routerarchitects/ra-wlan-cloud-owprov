@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 //
 // Created by stephane bourque on 2021-10-18.
 //
@@ -23,62 +26,62 @@ namespace OpenWifi {
 		J.set("id", O.id);
 	}
 
-	template <typename R, typename Q = decltype(R{}.entity)>
+	template <ORM::ReadErrors Errors, typename R, typename Q = decltype(R{}.entity)>
 	void Extend_entity(const R &T, Poco::JSON::Object &EI) {
 		if constexpr (std::is_same_v<Q, std::string>) {
 			if (!T.entity.empty()) {
 				Poco::JSON::Object EntObj;
 				ProvObjects::Entity Entity;
-				if (StorageService()->EntityDB().GetRecord("id", T.entity, Entity)) {
+				if (StorageService()->EntityDB().GetRecord("id", T.entity, Entity, Errors)) {
 					AddInfoBlock(Entity.info, EntObj);
 				}
 				EI.set("entity", EntObj);
 			}
 		}
 	}
-	template <typename... Ts> void Extend_entity(Ts... args) {
+	template <ORM::ReadErrors Errors, typename... Ts> void Extend_entity(Ts... args) {
 		static_assert(sizeof...(args) == 2);
 	}
 
-	template <typename R, typename Q = decltype(R{}.managementPolicy)>
+	template <ORM::ReadErrors Errors, typename R, typename Q = decltype(R{}.managementPolicy)>
 	void Extend_managementPolicy(const R &T, Poco::JSON::Object &EI) {
 		if constexpr (std::is_same_v<Q, std::string>) {
 			if (!T.managementPolicy.empty()) {
 				Poco::JSON::Object PolObj;
 				ProvObjects::ManagementPolicy Policy;
-				if (StorageService()->PolicyDB().GetRecord("id", T.managementPolicy, Policy)) {
+				if (StorageService()->PolicyDB().GetRecord("id", T.managementPolicy, Policy, Errors)) {
 					AddInfoBlock(Policy.info, PolObj);
 				}
 				EI.set("managementPolicy", PolObj);
 			}
 		}
 	}
-	template <typename... Ts> void Extend_managementPolicy(Ts... args) {
+	template <ORM::ReadErrors Errors, typename... Ts> void Extend_managementPolicy(Ts... args) {
 		static_assert(sizeof...(args) == 2);
 	}
 
-	template <typename R, typename Q = decltype(R{}.venue)>
+	template <ORM::ReadErrors Errors, typename R, typename Q = decltype(R{}.venue)>
 	void Extend_venue(const R &T, Poco::JSON::Object &EI) {
 		if constexpr (std::is_same_v<Q, std::string>) {
 			if (!T.venue.empty()) {
 				Poco::JSON::Object VenObj;
 				ProvObjects::Venue Venue;
-				if (StorageService()->VenueDB().GetRecord("id", T.venue, Venue)) {
+				if (StorageService()->VenueDB().GetRecord("id", T.venue, Venue, Errors)) {
 					AddInfoBlock(Venue.info, VenObj);
 				}
 				EI.set("venue", VenObj);
 			}
 		}
 	}
-	template <typename... Ts> void Extend_venue(Ts... args) { static_assert(sizeof...(args) == 2); }
+	template <ORM::ReadErrors Errors, typename... Ts> void Extend_venue(Ts... args) { static_assert(sizeof...(args) == 2); }
 
-	template <typename R, typename Q = decltype(std::declval<R>().subscriber)>
+	template <ORM::ReadErrors Errors, typename R, typename Q = decltype(std::declval<R>().subscriber)>
 	void Extend_subscriber(const R &T, Poco::JSON::Object &EI) {
 		if constexpr (std::is_same_v<Q, std::string>) {
 			if (!T.subscriber.empty()) {
 				Poco::JSON::Object SubObj;
 				ProvObjects::SignupEntry Signup;
-				if (StorageService()->SignupDB().GetRecord("userid", T.subscriber, Signup)) {
+				if (StorageService()->SignupDB().GetRecord("userid", T.subscriber, Signup, Errors)) {
 					SubObj.set("email", Signup.email);
 					SubObj.set("description", Signup.info.description);
 				}
@@ -87,45 +90,45 @@ namespace OpenWifi {
 			}
 		}
 	}
-	template <typename... Ts> void Extend_subscriber(Ts... args) {
+	template <ORM::ReadErrors Errors, typename... Ts> void Extend_subscriber(Ts... args) {
 		static_assert(sizeof...(args) == 2);
 	}
 
-	template <typename R, typename Q = decltype(R{}.contact)>
+	template <ORM::ReadErrors Errors, typename R, typename Q = decltype(R{}.contact)>
 	void Extend_contact(const R &T, Poco::JSON::Object &EI) {
 		if constexpr (std::is_same_v<Q, std::string>) {
 			if (!T.contact.empty()) {
 				Poco::JSON::Object ConObj;
 				ProvObjects::Contact Contact;
-				if (StorageService()->ContactDB().GetRecord("id", T.contact, Contact)) {
+				if (StorageService()->ContactDB().GetRecord("id", T.contact, Contact, Errors)) {
 					AddInfoBlock(Contact.info, ConObj);
 				}
 				EI.set("contact", ConObj);
 			}
 		}
 	}
-	template <typename... Ts> void Extend_contact(Ts... args) {
+	template <ORM::ReadErrors Errors, typename... Ts> void Extend_contact(Ts... args) {
 		static_assert(sizeof...(args) == 2);
 	}
 
-	template <typename R, typename Q = decltype(R{}.location)>
+	template <ORM::ReadErrors Errors, typename R, typename Q = decltype(R{}.location)>
 	void Extend_location(const R &T, Poco::JSON::Object &EI) {
 		if constexpr (std::is_same_v<Q, std::string>) {
 			if (!T.location.empty()) {
 				Poco::JSON::Object LocObj;
 				ProvObjects::Location Location;
-				if (StorageService()->LocationDB().GetRecord("id", T.location, Location)) {
+				if (StorageService()->LocationDB().GetRecord("id", T.location, Location, Errors)) {
 					AddInfoBlock(Location.info, LocObj);
 				}
 				EI.set("location", LocObj);
 			}
 		}
 	}
-	template <typename... Ts> void Extend_location(Ts... args) {
+	template <ORM::ReadErrors Errors, typename... Ts> void Extend_location(Ts... args) {
 		static_assert(sizeof...(args) == 2);
 	}
 
-	template <typename R, typename Q = decltype(R{}.deviceConfiguration)>
+	template <ORM::ReadErrors Errors, typename R, typename Q = decltype(R{}.deviceConfiguration)>
 	void Extend_deviceConfiguration(const R &T, Poco::JSON::Object &EI) {
 		if constexpr (std::is_same_v<Q, std::string>) {
 			if (!T.deviceConfiguration.empty()) {
@@ -143,7 +146,7 @@ namespace OpenWifi {
 				Poco::JSON::Array ObjArr;
 				ProvObjects::DeviceConfiguration DevConf;
 				for (const auto &i : T.deviceConfiguration) {
-					if (StorageService()->ConfigurationDB().GetRecord("id", i, DevConf)) {
+					if (StorageService()->ConfigurationDB().GetRecord("id", i, DevConf, Errors)) {
 						Poco::JSON::Object InnerObj;
 						AddInfoBlock(DevConf.info, InnerObj);
 						ObjArr.add(InnerObj);
@@ -154,19 +157,20 @@ namespace OpenWifi {
 		}
 	}
 
-	template <typename... Ts> void Extend_deviceConfiguration(Ts... args) {
+	template <ORM::ReadErrors Errors, typename... Ts> void Extend_deviceConfiguration(Ts... args) {
 		static_assert(sizeof...(args) == 2);
 	}
 
-	template <typename R> bool AddExtendedInfo(const R &T, Poco::JSON::Object &O) {
+	template <ORM::ReadErrors Errors = ORM::ReadErrors::Suppress, typename R>
+	bool AddExtendedInfo(const R &T, Poco::JSON::Object &O) {
 		Poco::JSON::Object EI;
-		Extend_entity(T, EI);
-		Extend_deviceConfiguration(T, EI);
-		Extend_location(T, EI);
-		Extend_contact(T, EI);
-		Extend_venue(T, EI);
-		Extend_subscriber(T, EI);
-		Extend_managementPolicy(T, EI);
+		Extend_entity<Errors>(T, EI);
+		Extend_deviceConfiguration<Errors>(T, EI);
+		Extend_location<Errors>(T, EI);
+		Extend_contact<Errors>(T, EI);
+		Extend_venue<Errors>(T, EI);
+		Extend_subscriber<Errors>(T, EI);
+		Extend_managementPolicy<Errors>(T, EI);
 		O.set("extendedInfo", EI);
 		return true;
 	}
@@ -193,11 +197,11 @@ namespace OpenWifi {
 		Poco::JSON::Array ObjArr;
 		for (const auto &i : R.SelectedRecords()) {
 			ProvObjects::InventoryTag E;
-			if (DBInstance.GetRecord(is_uuid(i) ? "id" : "serialNumber", i, E)) {
+			if (DBInstance.GetRecord(is_uuid(i) ? "id" : "serialNumber", i, E, ORM::ReadErrors::Propagate)) {
 				Poco::JSON::Object Obj;
 				E.to_json(Obj);
 				if (R.NeedAdditionalInfo())
-					AddExtendedInfo(E, Obj);
+					AddExtendedInfo<ORM::ReadErrors::Propagate>(E, Obj);
 				ObjArr.add(Obj);
 			} else {
 				return R.BadRequest(RESTAPI::Errors::UnknownId);
@@ -636,12 +640,13 @@ namespace OpenWifi {
 		return true;
 	}
 
-	inline std::string FindParentEntity(const ProvObjects::Venue &V) {
+	inline std::string FindParentEntity(const ProvObjects::Venue &V,
+										 ORM::ReadErrors Errors = ORM::ReadErrors::Suppress) {
 		if (V.parent.empty())
 			return V.entity;
 		ProvObjects::Venue P;
-		if (StorageService()->VenueDB().GetRecord("id", V.parent, P))
-			return FindParentEntity(P);
+		if (StorageService()->VenueDB().GetRecord("id", V.parent, P, Errors))
+			return FindParentEntity(P, Errors);
 		return EntityDB::RootUUID();
 	}
 
