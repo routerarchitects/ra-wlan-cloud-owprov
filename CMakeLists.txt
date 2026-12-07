@@ -369,6 +369,7 @@ add_executable(service_discovery_test
         src/framework/RESTAPI_IntServer.cpp
         src/framework/RESTAPI_ExtServer.cpp
         src/framework/AuthClient.cpp
+        src/framework/RedisCache.cpp
         src/framework/ALBserver.cpp
         src/framework/EventBusManager.cpp
         src/framework/KafkaManager.cpp

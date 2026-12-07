@@ -88,6 +88,13 @@ namespace OpenWifi {
 	}
 
 	namespace SecurityObjects {
+		bool WebToken::from_json([[maybe_unused]] const Poco::JSON::Object::Ptr &obj) {
+			return true;
+		}
+		bool UserInfo::from_json([[maybe_unused]] const Poco::JSON::Object::Ptr &obj) {
+			return true;
+		}
+		void UserInfoAndPolicy::to_json([[maybe_unused]] Poco::JSON::Object &obj) const {}
 		bool UserInfoAndPolicy::from_json([[maybe_unused]] const Poco::JSON::Object::Ptr &obj) {
 			return true;
 		}
