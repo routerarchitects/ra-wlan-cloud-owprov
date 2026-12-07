@@ -436,6 +436,9 @@ RedisCacheConfig MakeRedisCacheConfig() {
         int ttl = static_cast<int>(MicroServiceConfigGetInt("openwifi.redis.cache.ttl", 60));
         cfg.cacheTtlSec = (ttl >= 10 && ttl <= 60) ? ttl : 60;
 
+        int authTtl = static_cast<int>(MicroServiceConfigGetInt("openwifi.redis.auth-cache.ttl", 300));
+        cfg.authCacheTtlSec = (authTtl > 0) ? authTtl : 300;
+
         int maxTotal = static_cast<int>(MicroServiceConfigGetInt("openwifi.redis.pool.maxtotal", 32));
         if (maxTotal >= 1 && maxTotal <= 256) cfg.maxTotalConnections = maxTotal;
 
@@ -963,6 +966,55 @@ bool RedisCache::Invalidate(const std::string &Key, const std::string &Committed
     return ok;
 #else
     (void)CommittedVersion;
+    return false;
+#endif
+}
+
+std::optional<std::string> RedisCache::GetRaw(const std::string &Key) {
+    if (Key.empty()) return std::nullopt;
+    std::optional<std::string> out;
+#ifdef USE_POCO_REDIS
+    Impl_->Execute("GET_RAW", Key, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array Cmd;
+            Cmd << "GET" << Key;
+            auto reply = client.execute<Poco::Redis::BulkString>(Cmd);
+            if (!reply.isNull()) out = reply.value();
+        });
+#endif
+    return out;
+}
+
+bool RedisCache::SetRawWithTtl(const std::string &Key, const std::string &Value, int TtlSec) {
+    if (Key.empty() || TtlSec <= 0) return false;
+#ifdef USE_POCO_REDIS
+    bool ok = false;
+    Impl_->Execute("SET_RAW_TTL", Key, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array Cmd;
+            Cmd << "SET" << Key << Value << "EX" << std::to_string(TtlSec);
+            ok = (client.execute<std::string>(Cmd) == "OK");
+        });
+    return ok;
+#else
+    (void)Value; (void)TtlSec;
+    return false;
+#endif
+}
+
+bool RedisCache::DeleteRaw(const std::string &Key) {
+    if (Key.empty()) return false;
+#ifdef USE_POCO_REDIS
+    bool ok = false;
+    Impl_->Execute("DEL_RAW", Key, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array Cmd;
+            Cmd << "DEL" << Key;
+            (void)client.execute<Poco::Int64>(Cmd);
+            ok = true;
+        });
+    return ok;
+#else
     return false;
 #endif
 }

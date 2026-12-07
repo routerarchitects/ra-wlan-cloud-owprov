@@ -4,8 +4,12 @@
 
 #pragma once
 
-#include "Poco/ExpireLRUCache.h"
+#include <memory>
+#include <mutex>
+#include <string>
+
 #include "RESTObjects/RESTAPI_SecurityObjects.h"
+#include "framework/RedisCache.h"
 #include "framework/SubSystemServer.h"
 #include "framework/utils.h"
 
@@ -22,27 +26,36 @@ namespace OpenWifi {
 			return instance_;
 		}
 
-		struct ApiKeyCacheEntry {
-			OpenWifi::SecurityObjects::UserInfoAndPolicy UserInfo;
-			std::uint64_t ExpiresOn;
-		};
-
-		inline int Start() override { return 0; }
+		inline int Start() override {
+			auto Client = std::make_shared<RedisCache>(MakeRedisCacheConfig(), Logger());
+			std::lock_guard<std::mutex> Lock(RedisMutex_);
+			Redis_ = std::move(Client);
+			return 0;
+		}
 
 		inline void Stop() override {
 			poco_information(Logger(), "Stopping...");
-			std::lock_guard G(Mutex_);
-			Cache_.clear();
+			std::shared_ptr<RedisCache> OldRedis;
+			{
+				std::lock_guard<std::mutex> Lock(RedisMutex_);
+				OldRedis = std::move(Redis_);
+			}
+			OldRedis.reset();
 			poco_information(Logger(), "Stopped...");
 		}
 
-		inline void RemovedCachedToken(const std::string &Token) {
-			Cache_.remove(Token);
-			ApiKeyCache_.remove(Token);
+		[[nodiscard]] inline static std::string MakeTokenCacheKey(const std::string &Token) {
+			return Token.empty() ? std::string{} : "auth-cache:token:" + Utils::ComputeHash(Token);
 		}
 
+		[[nodiscard]] inline static std::string MakeApiKeyCacheKey(const std::string &ApiKey) {
+			return ApiKey.empty() ? std::string{} : "auth-cache:apikey:" + Utils::ComputeHash(ApiKey);
+		}
+
+		void RemovedCachedToken(const std::string &Token);
+
 		inline static bool IsTokenExpired(const SecurityObjects::WebToken &T) {
-			return ((T.expires_in_ + T.created_) < Utils::Now());
+			return ((T.expires_in_ + T.created_) <= Utils::Now());
 		}
 
 		bool RetrieveTokenInformation(const std::string &SessionToken,
@@ -62,9 +75,13 @@ namespace OpenWifi {
 						   bool &Expired, bool &Contacted, bool &Suspended);
 
 	  private:
-		Poco::ExpireLRUCache<std::string, OpenWifi::SecurityObjects::UserInfoAndPolicy> Cache_{
-			512, 1200000};
-		Poco::ExpireLRUCache<std::string, ApiKeyCacheEntry> ApiKeyCache_{512, 1200000};
+		[[nodiscard]] std::shared_ptr<RedisCache> GetRedis() const {
+			std::lock_guard<std::mutex> Lock(RedisMutex_);
+			return Redis_;
+		}
+
+		mutable std::mutex RedisMutex_;
+		std::shared_ptr<RedisCache> Redis_;
 	};
 
 	inline auto AuthClient() { return AuthClient::instance(); }

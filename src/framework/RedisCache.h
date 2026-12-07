@@ -25,6 +25,7 @@ struct RedisCacheConfig {
     int         db                  = 0;     ///< openwifi.redis.db
     int         timeoutMs           = 2000;  ///< openwifi.redis.timeout (ms)
     int         cacheTtlSec         = 60;    ///< openwifi.redis.cache.ttl (clamped to 10-60s)
+    int         authCacheTtlSec     = 300;   ///< openwifi.redis.auth-cache.ttl (default 300s)
     size_t      maxTotalConnections = 32;    ///< Maximum total (active + idle) connections in pool
     size_t      maxIdleConnections  = 16;    ///< Maximum idle connections kept in pool
 };
@@ -126,6 +127,11 @@ class RedisCache {
     /// Returns false only on Redis failure. Never throws. Logs ERROR on failure (Spec §6.3.1).
     /// Thread-safe; safe to call from multiple OWPROV instances sharing the same Redis.
     bool Invalidate(const std::string &Key, const std::string &CommittedVersion);
+
+    /// Direct raw string read/write/delete for non-versioned shared Redis entries (e.g. AuthClient).
+    [[nodiscard]] std::optional<std::string> GetRaw(const std::string &Key);
+    bool SetRawWithTtl(const std::string &Key, const std::string &Value, int TtlSec);
+    bool DeleteRaw(const std::string &Key);
 
     /// Returns the total number of Invalidate() calls that failed to contact Redis since startup.
     /// Exposes the owprov_redis_invalidation_failures_total metric.
