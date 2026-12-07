@@ -242,8 +242,11 @@ namespace {
 		std::mutex mutex;
 		std::vector<std::string> deviceSetTypes{"edgecore_eap101"};
 		std::vector<std::string> missingDeviceSetTypes{"discovered_ap_x1"};
+		std::atomic<bool> supportUnifiedCatalog{true};
+		std::atomic<bool> failUnifiedCatalog{false};
 		std::atomic<bool> failDeviceSet{false};
 		std::atomic<bool> failMissingDeviceSet{false};
+		std::atomic<int> unifiedCatalogRequests{0};
 		std::atomic<int> deviceSetRequests{0};
 		std::atomic<int> missingDeviceSetRequests{0};
 	};
@@ -258,18 +261,63 @@ namespace {
 			const auto params = uri.getQueryParameters();
 			bool hasDeviceSet = false;
 			bool hasMissingDeviceSet = false;
+			bool hasUnifiedCatalog = false;
 			for (const auto &p : params) {
 				if (p.first == "deviceSet" && p.second == "true")
 					hasDeviceSet = true;
 				if (p.first == "missingDeviceSet" && p.second == "true")
 					hasMissingDeviceSet = true;
+				if (p.first == "deviceTypeCatalog" && p.second == "true")
+					hasUnifiedCatalog = true;
 			}
 
 			response.setContentType("application/json");
-			if (hasDeviceSet && hasMissingDeviceSet) {
+			if ((hasDeviceSet && hasMissingDeviceSet) ||
+				(hasUnifiedCatalog && (hasDeviceSet || hasMissingDeviceSet))) {
 				response.setStatus(Poco::Net::HTTPResponse::HTTP_BAD_REQUEST);
 				auto &out = response.send();
 				out << R"({"ErrorCode":400,"ErrorDescription":"mutually exclusive"})";
+				return;
+			}
+
+			if (hasUnifiedCatalog) {
+				state_.unifiedCatalogRequests.fetch_add(1);
+				if (!state_.supportUnifiedCatalog.load()) {
+					response.setStatus(Poco::Net::HTTPResponse::HTTP_BAD_REQUEST);
+					response.send() << R"({"ErrorCode":400,"ErrorDescription":"unsupported"})";
+					return;
+				}
+				if (state_.failUnifiedCatalog.load()) {
+					response.setStatus(Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE);
+					response.send() << "{}";
+					return;
+				}
+				std::vector<std::string> avail, missing;
+				{
+					std::lock_guard<std::mutex> lock(state_.mutex);
+					avail = state_.deviceSetTypes;
+					missing = state_.missingDeviceSetTypes;
+				}
+				Poco::JSON::Object body;
+				Poco::JSON::Array arr;
+				for (const auto &t : avail) {
+					Poco::JSON::Object entry;
+					entry.set("deviceType", t);
+					entry.set("platform", "ap");
+					entry.set("firmwareAvailable", true);
+					arr.add(entry);
+				}
+				for (const auto &t : missing) {
+					Poco::JSON::Object entry;
+					entry.set("deviceType", t);
+					entry.set("platform", "ap");
+					entry.set("firmwareAvailable", false);
+					arr.add(entry);
+				}
+				body.set("deviceTypes", arr);
+				response.setStatus(Poco::Net::HTTPResponse::HTTP_OK);
+				auto &out = response.send();
+				body.stringify(out);
 				return;
 			}
 
@@ -348,17 +396,15 @@ namespace {
 		Check(!DeviceTypeCache()->IsAcceptableDeviceType("discovered_ap_x1"),
 			  "discovered_ap_x1 should not be cached before refresh");
 
-		const int beforeDeviceSet = fms.deviceSetRequests.load();
-		const int beforeMissingSet = fms.missingDeviceSetRequests.load();
+		const int beforeUnified = fms.unifiedCatalogRequests.load();
 
 		DispatchFirmwareEvent(R"({"event":"firmware_uploaded","deviceType":"edgecore_eap101"})");
 
 		Check(WaitUntil([&]() {
-				  return fms.deviceSetRequests.load() > beforeDeviceSet &&
-						 fms.missingDeviceSetRequests.load() > beforeMissingSet &&
+				  return fms.unifiedCatalogRequests.load() > beforeUnified &&
 						 DeviceTypeCache()->IsAcceptableDeviceType("discovered_ap_x1");
 			  }),
-			  "firmware_events must trigger immediate refresh merging deviceSet and missingDeviceSet");
+			  "firmware_events must trigger immediate refresh via unified deviceTypeCatalog");
 
 		Check(DeviceTypeCache()->IsAcceptableDeviceType("edgecore_eap101"),
 			  "cataloged deviceSet type must be accepted");
@@ -376,11 +422,11 @@ namespace {
 			fms.missingDeviceSetTypes = {"discovered_sw_y2"};
 		}
 
-		const int beforeDeviceSet = fms.deviceSetRequests.load();
+		const int beforeUnified = fms.unifiedCatalogRequests.load();
 		DispatchFirmwareEvent(R"({"event":"firmware_deleted","deviceType":"discovered_ap_x1"})");
 
 		Check(WaitUntil([&]() {
-				  return fms.deviceSetRequests.load() > beforeDeviceSet &&
+				  return fms.unifiedCatalogRequests.load() > beforeUnified &&
 						 DeviceTypeCache()->IsAcceptableDeviceType("discovered_sw_y2") &&
 						 !DeviceTypeCache()->IsAcceptableDeviceType("discovered_ap_x1");
 			  }),
@@ -415,8 +461,10 @@ namespace {
 				  "retry must load the discovered type after FMS recovers");
 		};
 
+		fms.supportUnifiedCatalog = false;
 		checkFailure(fms.failMissingDeviceSet, "edgecore_eap101", "discovered_sw_y2", "next_discovery");
 		checkFailure(fms.failDeviceSet, "replacement_catalog", "next_discovery", "later_discovery");
+		fms.supportUnifiedCatalog = true;
 		{
 			std::lock_guard<std::mutex> lock(fms.mutex);
 			fms.deviceSetTypes = {"edgecore_eap101"};
