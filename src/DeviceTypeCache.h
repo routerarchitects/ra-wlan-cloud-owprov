@@ -22,6 +22,7 @@
 #include "framework/OpenAPIRequests.h"
 #include "framework/SubSystemServer.h"
 
+#include "Poco/JSON/Parser.h"
 #include "Poco/Timer.h"
 
 namespace OpenWifi {
@@ -45,7 +46,22 @@ namespace OpenWifi {
 
 			if (FirmwareEventsWatcherId_ == 0) {
 				Types::TopicNotifyFunction onFirmwareEvent =
-					[this](const std::string &, const std::string &) { RequestRefresh(); };
+					[this](const std::string &, const std::string &Payload) {
+						std::string CatalogVersion;
+						try {
+							Poco::JSON::Parser Parser;
+							auto Parsed = Parser.parse(Payload);
+							if (Parsed.type() == typeid(Poco::JSON::Object::Ptr)) {
+								auto Obj = Parsed.extract<Poco::JSON::Object::Ptr>();
+								if (Obj && Obj->has("catalogVersion") &&
+									Obj->get("catalogVersion").isString()) {
+									CatalogVersion = Obj->get("catalogVersion").toString();
+								}
+							}
+						} catch (...) {
+						}
+						RequestRefresh(CatalogVersion);
+					};
 				FirmwareEventsWatcherId_ = KafkaManager()->RegisterTopicWatcher(
 					KafkaTopics::FIRMWARE_EVENTS, onFirmwareEvent, KafkaConsumerType::Broadcast);
 			}
@@ -78,10 +94,13 @@ namespace OpenWifi {
 
 		inline void onTimer([[maybe_unused]] Poco::Timer &timer) { RequestRefresh(); }
 
-		inline void RequestRefresh() {
+		inline void RequestRefresh(const std::string &CatalogVersion = "") {
 			{
 				std::lock_guard<std::mutex> lock(RefreshMutex_);
 				RefreshRequested_ = true;
+				if (!CatalogVersion.empty()) {
+					PendingCatalogVersion_ = CatalogVersion;
+				}
 			}
 			RefreshCV_.notify_one();
 		}
@@ -114,6 +133,7 @@ namespace OpenWifi {
 		std::condition_variable RefreshCV_;
 		bool Stopping_ = false;
 		bool RefreshRequested_ = false;
+		std::string PendingCatalogVersion_;
 		std::thread RefreshThread_;
 
 		inline DeviceTypeCache() noexcept
@@ -127,11 +147,16 @@ namespace OpenWifi {
 				RefreshCV_.wait(lock, [this]() { return Stopping_ || RefreshRequested_; });
 				for (unsigned Attempt = 0; !Stopping_; ++Attempt) {
 					RefreshRequested_ = false;
+					const std::string RequestedVersion = std::move(PendingCatalogVersion_);
+					PendingCatalogVersion_.clear();
 					lock.unlock();
-					const bool Updated = UpdateDeviceTypes();
+					const bool Updated = UpdateDeviceTypes(RequestedVersion);
 					lock.lock();
 					if (Updated || Attempt == MaxRetries) {
 						break;
+					}
+					if (!RequestedVersion.empty() && PendingCatalogVersion_.empty()) {
+						PendingCatalogVersion_ = RequestedVersion;
 					}
 					// Coalesce incoming notifications into the retry without bypassing the delay.
 					RefreshCV_.wait_for(lock, InitialDelay * (1u << Attempt),
@@ -169,10 +194,14 @@ namespace OpenWifi {
 			return true;
 		}
 
-		inline bool FetchDeviceSet(std::set<std::string> &Out) {
+		inline bool FetchDeviceSet(std::set<std::string> &Out,
+								   const std::string &CatalogVersion = "") {
 			try {
 				Types::StringPairVec QueryData;
 				QueryData.emplace_back("deviceSet", "true");
+				if (!CatalogVersion.empty()) {
+					QueryData.emplace_back("catalogVersion", CatalogVersion);
+				}
 				OpenAPIRequestGet Req(uSERVICE_FIRMWARE, "/api/v1/firmwares", QueryData, 10000);
 
 				auto Response = Poco::makeShared<Poco::JSON::Object>();
@@ -206,9 +235,9 @@ namespace OpenWifi {
 			return false;
 		}
 
-		inline bool UpdateDeviceTypes() {
+		inline bool UpdateDeviceTypes(const std::string &CatalogVersion = "") {
 			std::set<std::string> MergedTypes;
-			if (!FetchDeviceSet(MergedTypes)) {
+			if (!FetchDeviceSet(MergedTypes, CatalogVersion)) {
 				return false;
 			}
 
