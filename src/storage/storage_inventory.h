@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -28,14 +34,15 @@ namespace OpenWifi {
 		bool CreateFromConnection(const std::string &SerialNumber,
 								  const std::string &ConnectionInfo, const std::string &DeviceType,
 								  const std::string &Locale,
-								  const bool isConnection);
+								  const bool isConnection,
+								  const std::string &Platform = "");
 
 		void InitializeSerialCache();
-		bool GetRRMDeviceList(Types::UUIDvec_t &DeviceList);
+		bool GetRRMDeviceList(Types::UUIDvec_t &DeviceList, ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
 
 		bool EvaluateDeviceIDRules(const std::string &id, ProvObjects::DeviceRules &Rules);
 		bool EvaluateDeviceSerialNumberRules(const std::string &serialNumber,
-											 ProvObjects::DeviceRules &Rules);
+											 ProvObjects::DeviceRules &Rules, ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
 		bool MovePlacement(DbTransaction &tx, const ProvObjects::InventoryTag &before,
 						   const ProvObjects::InventoryTag &after);
 		bool CleanupAssociations(DbTransaction &tx, const ProvObjects::InventoryTag &record);
@@ -43,6 +50,10 @@ namespace OpenWifi {
 								  const std::string &inventoryId);
 		std::optional<std::string> ResolveLifecycleEntity(const ProvObjects::InventoryTag &record,
 													 DbTransaction *tx = nullptr);
+		static bool LifecycleFieldsChanged(const ProvObjects::InventoryTag &before,
+											   const ProvObjects::InventoryTag &after);
+		bool QueueLifecycleUpdate(DbTransaction &tx, const ProvObjects::InventoryTag &saved,
+								  const std::string &previousVenue);
 		[[nodiscard]] bool IsMySQL() const { return Type_ == OpenWifi::DBType::mysql; }
 
 		inline uint32_t Version() override { return 1; }
@@ -56,6 +67,6 @@ namespace OpenWifi {
 	  private:
 		bool EnsureSerialUniqueIndex();
 		bool EvaluateDeviceRules(const ProvObjects::InventoryTag &T,
-								 ProvObjects::DeviceRules &Rules);
+								 ProvObjects::DeviceRules &Rules, ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
 	};
 } // namespace OpenWifi

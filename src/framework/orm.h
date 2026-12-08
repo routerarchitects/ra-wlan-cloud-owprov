@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -34,6 +37,13 @@
 #include "fmt/format.h"
 
 namespace ORM {
+	enum class ReadErrors { Suppress, Propagate };
+
+	class ReadFailure : public Poco::RuntimeException {
+	  public:
+		ReadFailure() : Poco::RuntimeException("Database read failed") {}
+	};
+
 
 	template <typename T, typename = void>
 	struct has_is_null : std::false_type {};
@@ -595,7 +605,8 @@ namespace ORM {
 		}
 
 		template <typename T>
-		bool GetRecord(field_name_t FieldName, const T &Value, RecordType &R) {
+		bool GetRecord(field_name_t FieldName, const T &Value, RecordType &R,
+					   ReadErrors Errors = ReadErrors::Suppress) {
 			try {
 				assert(ValidFieldName(FieldName));
 
@@ -615,7 +626,6 @@ namespace ORM {
 
 				Select << ConvertParams(St), Poco::Data::Keywords::into(RT),
 					Poco::Data::Keywords::use(tValue);
-				Select.execute();
 
 				if (Select.execute() == 1) {
 					Convert(RT, R);
@@ -625,6 +635,8 @@ namespace ORM {
 				}
 			} catch (const Poco::Exception &E) {
 				Logger_.log(E);
+				if (Errors == ReadErrors::Propagate)
+					throw ReadFailure();
 			}
 			return false;
 		}
@@ -878,15 +890,16 @@ namespace ORM {
 		}
 
 		bool Iterate(std::function<bool(const RecordType &R)> F,
-					 const std::string &WhereClause = "") {
+					 const std::string &WhereClause = "",
+					 ReadErrors Errors = ReadErrors::Suppress) {
 			try {
 
 				uint64_t Offset = 0;
 				uint64_t Batch = 50;
-				bool Done = false;
-				while (!Done) {
+				while (true) {
 					std::vector<RecordType> Records;
-					if (GetRecords(Offset, Batch, Records, WhereClause)) {
+					bool QuerySucceeded = false;
+					if (GetRecords(Offset, Batch, Records, WhereClause, "", &QuerySucceeded)) {
 						for (const auto &i : Records) {
 							if (!F(i))
 								return true;
@@ -895,10 +908,9 @@ namespace ORM {
 							return true;
 						Offset += Batch;
 					} else {
-						Done = true;
+						return QuerySucceeded || Errors == ReadErrors::Suppress;
 					}
 				}
-				return true;
 			} catch (const Poco::Exception &E) {
 				Logger_.log(E);
 			}

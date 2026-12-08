@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 //
 //	License type: BSD 3-Clause License
 //	License copy: https://github.com/Telecominfraproject/wlan-cloud-ucentralgw/blob/master/LICENSE
@@ -20,14 +23,14 @@ namespace OpenWifi {
 	void RESTAPI_entity_handler::DoGet() {
 		std::string UUID = GetBinding("uuid", "");
 		ProvObjects::Entity Existing;
-		if (UUID.empty() || !DB_.GetRecord("id", UUID, Existing)) {
+		if (UUID.empty() || !DB_.GetRecord("id", UUID, Existing, ORM::ReadErrors::Propagate)) {
 			return NotFound();
 		}
 
 		Poco::JSON::Object Answer;
 		Existing.to_json(Answer);
 		if (NeedAdditionalInfo())
-			AddExtendedInfo(Existing, Answer);
+			AddExtendedInfo<ORM::ReadErrors::Propagate>(Existing, Answer);
 		ReturnObject(Answer);
 	}
 

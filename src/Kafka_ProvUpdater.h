@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 // Created by stephane bourque on 2022-04-01.
 //
@@ -102,13 +108,11 @@ namespace OpenWifi {
 		Payload.set("timestamp", Utils::Now());
 		Payload.set("venueId", tag.venue);
 		Payload.set("deviceType", tag.deviceType);
+		Payload.set("platform", tag.platform);
 		Payload.set("entityId", entityId);
 		Payload.set("subscriberId", tag.subscriber);
 		if (event == DeviceLifecycleEvent::device_venue_updated) {
 			Payload.set("previousVenueId", previousVenueId);
-		}
-		if (event == DeviceLifecycleEvent::device_added) {
-			Payload.set("platform", tag.platform.empty() ? std::string("AP") : tag.platform);
 		}
 
 		KafkaManager()->PostMessage(KafkaTopics::DEVICE_LIFECYCLE, CanonicalSerial, Payload, true,

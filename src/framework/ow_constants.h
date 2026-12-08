@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ * Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+ */
+
 //
 // Created by stephane bourque on 2022-02-21.
 //
@@ -699,6 +705,7 @@ namespace OpenWifi::uCentralProtocol {
 
 	static const char *SERIALNUMBER = "serialNumber";
 	static const char *COMPATIBLE = "compatible";
+	static const char *PLATFORM = "platform";
 	static const char *DISCONNECTION = "disconnection";
 	static const char *TIMESTAMP = "timestamp";
 	static const char *SYSTEM = "system";

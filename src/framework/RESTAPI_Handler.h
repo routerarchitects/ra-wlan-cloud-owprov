@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 //
 // Created by stephane bourque on 2022-10-25.
 //
@@ -10,6 +13,8 @@
 #include <shared_mutex>
 #include <string>
 #include <vector>
+
+#include "framework/orm.h"
 
 #include "Poco/DeflatingStream.h"
 #include "Poco/JSON/Object.h"
@@ -139,6 +144,11 @@ namespace OpenWifi {
 
 				ParseParameters();
 
+				const auto Resource = GetResourceName(Poco::URI(RequestIn.getURI()).getPath());
+				if (Request->getMethod() == Poco::Net::HTTPRequest::HTTP_GET &&
+					(Resource == "inventory" || Resource == "venue" || Resource == "entity")) {
+					AuthorizationReadErrors_ = ORM::ReadErrors::Propagate;
+				}
 				std::string Reason;
 				if (!RoleIsAuthorized(RequestIn.getURI(), Request->getMethod(), Reason)) {
 					// AuthorizeSubscriberRequest may have already sent a 404 (uniform masking).
@@ -158,6 +168,8 @@ namespace OpenWifi {
 				else if (Request->getMethod() == Poco::Net::HTTPRequest::HTTP_PUT)
 					return DoPut();
 				return BadRequest(RESTAPI::Errors::UnsupportedHTTPMethod);
+			} catch (const ORM::ReadFailure &) {
+				return InternalError(RESTAPI::Errors::InternalError);
 			} catch (const Poco::Exception &E) {
 				Logger_.log(E);
 				return BadRequest(RESTAPI::Errors::InternalError);
@@ -807,7 +819,14 @@ namespace OpenWifi {
 								   const std::string &ParentEntityId,
 								   const std::string &ParentVenueId);
 		static void GetDescendantEntities(const std::string &id, std::set<std::string> &descendants);
-		static void GetDescendantVenues(const std::string &id, std::set<std::string> &venues);
+		static void GetDescendantVenues(const std::string &id, std::set<std::string> &venues,
+										ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
+
+		template <typename DB, typename Key, typename Record>
+		bool ReadAuthorizationRecord(DB &Table, const char *Field, const Key &Value, Record &Result) {
+			return Table.GetRecord(Field, Value, Result, AuthorizationReadErrors_);
+		}
+		ORM::ReadErrors AuthorizationReadErrors_ = ORM::ReadErrors::Suppress;
 		std::string GetResourceName(const std::string &Path);
 
 	  protected:

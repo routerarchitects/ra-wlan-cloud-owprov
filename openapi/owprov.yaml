@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+# Copyright (c) 2025 Infernet Systems Pvt Ltd
+
 openapi: 3.0.1
 info:
   title: OpenWiFi Provisioning Model
@@ -1874,6 +1877,9 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        500:
+          description: Database read failed while resolving access or retrieving records.
+
     post:
       tags:
         - Entities
@@ -2296,6 +2302,15 @@ paths:
         - Inventory
       operationId: getInventoryTags
       summary: Retrieve a list of inventory.
+      description: >-
+        For a full scan, start with limit and omit after and modifiedAfter.
+        Default inventory pages are ordered by serialNumber ascending. Set after
+        to the last returned serialNumber to fetch the next page, and stop at a
+        successful empty page. For a delta scan, send the same inclusive
+        modifiedAfter watermark on every page. Keyset pagination does not
+        provide snapshot isolation. With after or modifiedAfter, omit orderBy
+        or use serialNumber:a. These parameters cannot be combined with select,
+        orderSpec=true, or rrmOnly=true.
       parameters:
         - in: query
           name: entity
@@ -2335,7 +2350,10 @@ paths:
             type: boolean
           required: false
         - in: query
-          description: return the number of devices
+          description: >-
+            Return the number of matching devices. A successful delegated count
+            with an empty visible scope returns {"count": 0}, including when
+            serialOnly is also supplied.
           name: countOnly
           schema:
             type: boolean
@@ -2374,6 +2392,29 @@ paths:
             type: string
             format: uuid
           required: false
+        - in: query
+          description: >-
+            Pass the last serialNumber from the previous page to resume with the
+            next serial number. Hexadecimal digits are case-insensitive. An
+            empty value starts from the beginning. When after is supplied,
+            offset is ignored.
+          name: after
+          schema:
+            type: string
+            maxLength: 30
+            pattern: '^[0-9a-fA-F]*$'
+          required: false
+        - in: query
+          description: >-
+            A positive Unix timestamp in seconds includes records modified at or
+            after that time. Zero includes all timestamps. Reuse the same
+            modifiedAfter throughout a cursor traversal.
+          name: modifiedAfter
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          required: false
       responses:
         200:
           description: Return a list of elements
@@ -2391,6 +2432,11 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        500:
+          description: >-
+            Database read failed while resolving access, counting devices, or
+            retrieving a page. This includes legacy requests and the first
+            bootstrap page with only limit.
 
   /inventory/{serialNumber}:
     get:
@@ -2455,6 +2501,9 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        500:
+          description: Database read failed while resolving access or retrieving records.
+
     post:
       tags:
         - Inventory
@@ -2743,6 +2792,9 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        500:
+          description: Database read failed while resolving access or retrieving records.
+
     post:
       tags:
         - Venues
