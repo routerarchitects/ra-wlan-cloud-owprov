@@ -152,70 +152,54 @@ namespace OpenWifi {
 			}
 		}
 
-		inline bool FetchDeviceTypeSet(const std::string &QueryParam,
-									   std::set<std::string> &Out) {
-			try {
-				Types::StringPairVec QueryData;
-				QueryData.emplace_back(QueryParam, "true");
-				OpenAPIRequestGet Req(uSERVICE_FIRMWARE, "/api/v1/firmwares", QueryData, 10000);
-
-				auto Response = Poco::makeShared<Poco::JSON::Object>();
-				auto StatusCode = Req.Do(Response);
-				if (StatusCode == Poco::Net::HTTPResponse::HTTP_OK && Response &&
-					Response->isArray("deviceTypes")) {
-					auto Array = Response->getArray("deviceTypes");
-					for (const auto &i : *Array) {
-						if (!i.isString()) {
-							poco_warning(Logger(), "FMS deviceTypes array contains a non-string value");
-							return false;
-						}
-						auto Value = i.toString();
-						if (!Value.empty()) {
-							Out.insert(std::move(Value));
-						}
-					}
-					return true;
-				}
-				poco_warning(Logger(),
-							 Poco::format("FMS %s=true query returned status %d", QueryParam,
-										  static_cast<int>(StatusCode)));
-			} catch (const Poco::Exception &E) {
-				Logger().log(E);
+		inline static bool AppendStringArray(const Poco::JSON::Array::Ptr &Array,
+											 std::set<std::string> &Out) {
+			if (!Array) {
+				return false;
 			}
-			return false;
+			for (const auto &i : *Array) {
+				if (!i.isString()) {
+					return false;
+				}
+				auto Value = i.toString();
+				if (!Value.empty()) {
+					Out.insert(std::move(Value));
+				}
+			}
+			return true;
 		}
 
-		inline bool FetchUnifiedDeviceTypeCatalog(std::set<std::string> &Out) {
+		inline bool FetchDeviceSet(std::set<std::string> &Out) {
 			try {
 				Types::StringPairVec QueryData;
-				QueryData.emplace_back("deviceTypeCatalog", "true");
+				QueryData.emplace_back("deviceSet", "true");
 				OpenAPIRequestGet Req(uSERVICE_FIRMWARE, "/api/v1/firmwares", QueryData, 10000);
 
 				auto Response = Poco::makeShared<Poco::JSON::Object>();
 				auto StatusCode = Req.Do(Response);
 				if (StatusCode == Poco::Net::HTTPResponse::HTTP_OK && Response &&
 					Response->isArray("deviceTypes")) {
-					auto Array = Response->getArray("deviceTypes");
-					for (const auto &item : *Array) {
-						if (item.type() != typeid(Poco::JSON::Object::Ptr)) {
-							poco_warning(Logger(), "FMS deviceTypeCatalog entry is not an object");
+					if (!AppendStringArray(Response->getArray("deviceTypes"), Out)) {
+						poco_warning(Logger(), "FMS deviceTypes array contains a non-string value");
+						return false;
+					}
+					if (Response->has("missingDeviceSet")) {
+						if (!Response->isObject("missingDeviceSet")) {
+							poco_warning(Logger(), "FMS missingDeviceSet field is not an object");
 							return false;
 						}
-						auto Entry = item.extract<Poco::JSON::Object::Ptr>();
-						if (!Entry || !Entry->has("deviceType") || !Entry->get("deviceType").isString()) {
-							poco_warning(Logger(), "FMS deviceTypeCatalog entry missing string deviceType");
+						auto MissingObj = Response->getObject("missingDeviceSet");
+						if (!MissingObj || !MissingObj->isArray("deviceTypes") ||
+							!AppendStringArray(MissingObj->getArray("deviceTypes"), Out)) {
+							poco_warning(Logger(),
+										 "FMS missingDeviceSet.deviceTypes is invalid");
 							return false;
-						}
-						auto Value = Entry->get("deviceType").toString();
-						if (!Value.empty()) {
-							Out.insert(std::move(Value));
 						}
 					}
 					return true;
 				}
-				poco_debug(Logger(),
-						   Poco::format("FMS deviceTypeCatalog=true query returned status %d",
-										static_cast<int>(StatusCode)));
+				poco_warning(Logger(), Poco::format("FMS deviceSet=true query returned status %d",
+													static_cast<int>(StatusCode)));
 			} catch (const Poco::Exception &E) {
 				Logger().log(E);
 			}
@@ -224,13 +208,8 @@ namespace OpenWifi {
 
 		inline bool UpdateDeviceTypes() {
 			std::set<std::string> MergedTypes;
-			if (!FetchUnifiedDeviceTypeCatalog(MergedTypes)) {
-				MergedTypes.clear();
-				const bool CatalogOk = FetchDeviceTypeSet("deviceSet", MergedTypes);
-				const bool MissingOk = FetchDeviceTypeSet("missingDeviceSet", MergedTypes);
-				if (!CatalogOk || !MissingOk) {
-					return false;
-				}
+			if (!FetchDeviceSet(MergedTypes)) {
+				return false;
 			}
 
 			std::vector<std::string> PersistedTypes;

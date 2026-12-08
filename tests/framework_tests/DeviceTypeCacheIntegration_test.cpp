@@ -242,13 +242,10 @@ namespace {
 		std::mutex mutex;
 		std::vector<std::string> deviceSetTypes{"edgecore_eap101"};
 		std::vector<std::string> missingDeviceSetTypes{"discovered_ap_x1"};
-		std::atomic<bool> supportUnifiedCatalog{true};
-		std::atomic<bool> failUnifiedCatalog{false};
+		std::atomic<bool> omitMissingDeviceSet{false};
+		std::atomic<bool> malformedDeviceSet{false};
 		std::atomic<bool> failDeviceSet{false};
-		std::atomic<bool> failMissingDeviceSet{false};
-		std::atomic<int> unifiedCatalogRequests{0};
 		std::atomic<int> deviceSetRequests{0};
-		std::atomic<int> missingDeviceSetRequests{0};
 	};
 
 	class MockFmsRequestHandler : public Poco::Net::HTTPRequestHandler {
@@ -260,92 +257,53 @@ namespace {
 			Poco::URI uri(request.getURI());
 			const auto params = uri.getQueryParameters();
 			bool hasDeviceSet = false;
-			bool hasMissingDeviceSet = false;
-			bool hasUnifiedCatalog = false;
 			for (const auto &p : params) {
 				if (p.first == "deviceSet" && p.second == "true")
 					hasDeviceSet = true;
-				if (p.first == "missingDeviceSet" && p.second == "true")
-					hasMissingDeviceSet = true;
-				if (p.first == "deviceTypeCatalog" && p.second == "true")
-					hasUnifiedCatalog = true;
 			}
 
 			response.setContentType("application/json");
-			if ((hasDeviceSet && hasMissingDeviceSet) ||
-				(hasUnifiedCatalog && (hasDeviceSet || hasMissingDeviceSet))) {
+			if (!hasDeviceSet) {
 				response.setStatus(Poco::Net::HTTPResponse::HTTP_BAD_REQUEST);
 				auto &out = response.send();
-				out << R"({"ErrorCode":400,"ErrorDescription":"mutually exclusive"})";
+				out << R"({"ErrorCode":400,"ErrorDescription":"missing deviceSet=true"})";
 				return;
 			}
 
-			if (hasUnifiedCatalog) {
-				state_.unifiedCatalogRequests.fetch_add(1);
-				if (!state_.supportUnifiedCatalog.load()) {
-					response.setStatus(Poco::Net::HTTPResponse::HTTP_BAD_REQUEST);
-					response.send() << R"({"ErrorCode":400,"ErrorDescription":"unsupported"})";
-					return;
-				}
-				if (state_.failUnifiedCatalog.load()) {
-					response.setStatus(Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE);
-					response.send() << "{}";
-					return;
-				}
-				std::vector<std::string> avail, missing;
-				{
-					std::lock_guard<std::mutex> lock(state_.mutex);
-					avail = state_.deviceSetTypes;
-					missing = state_.missingDeviceSetTypes;
-				}
-				Poco::JSON::Object body;
-				Poco::JSON::Array arr;
-				for (const auto &t : avail) {
-					Poco::JSON::Object entry;
-					entry.set("deviceType", t);
-					entry.set("platform", "ap");
-					entry.set("firmwareAvailable", true);
-					arr.add(entry);
-				}
-				for (const auto &t : missing) {
-					Poco::JSON::Object entry;
-					entry.set("deviceType", t);
-					entry.set("platform", "ap");
-					entry.set("firmwareAvailable", false);
-					arr.add(entry);
-				}
-				body.set("deviceTypes", arr);
-				response.setStatus(Poco::Net::HTTPResponse::HTTP_OK);
-				auto &out = response.send();
-				body.stringify(out);
-				return;
-			}
-
-			std::vector<std::string> types;
-			{
-				std::lock_guard<std::mutex> lock(state_.mutex);
-				if (hasDeviceSet) {
-					state_.deviceSetRequests.fetch_add(1);
-					types = state_.deviceSetTypes;
-				} else if (hasMissingDeviceSet) {
-					state_.missingDeviceSetRequests.fetch_add(1);
-					types = state_.missingDeviceSetTypes;
-				}
-			}
-
-			if ((hasDeviceSet && state_.failDeviceSet.load()) ||
-				(hasMissingDeviceSet && state_.failMissingDeviceSet.load())) {
+			state_.deviceSetRequests.fetch_add(1);
+			if (state_.failDeviceSet.load()) {
 				response.setStatus(Poco::Net::HTTPResponse::HTTP_SERVICE_UNAVAILABLE);
 				response.send() << "{}";
 				return;
 			}
+			if (state_.malformedDeviceSet.load()) {
+				response.setStatus(Poco::Net::HTTPResponse::HTTP_OK);
+				response.send() << R"({"deviceTypes":["bad"],"missingDeviceSet":"invalid"})";
+				return;
+			}
+
+			std::vector<std::string> avail, missing;
+			{
+				std::lock_guard<std::mutex> lock(state_.mutex);
+				avail = state_.deviceSetTypes;
+				missing = state_.missingDeviceSetTypes;
+			}
 
 			Poco::JSON::Object body;
 			Poco::JSON::Array arr;
-			for (const auto &t : types) {
+			for (const auto &t : avail) {
 				arr.add(t);
 			}
 			body.set("deviceTypes", arr);
+			if (!state_.omitMissingDeviceSet.load()) {
+				Poco::JSON::Object missingObj;
+				Poco::JSON::Array missingArr;
+				for (const auto &t : missing) {
+					missingArr.add(t);
+				}
+				missingObj.set("deviceTypes", missingArr);
+				body.set("missingDeviceSet", missingObj);
+			}
 			response.setStatus(Poco::Net::HTTPResponse::HTTP_OK);
 			auto &out = response.send();
 			body.stringify(out);
@@ -396,15 +354,15 @@ namespace {
 		Check(!DeviceTypeCache()->IsAcceptableDeviceType("discovered_ap_x1"),
 			  "discovered_ap_x1 should not be cached before refresh");
 
-		const int beforeUnified = fms.unifiedCatalogRequests.load();
+		const int beforeDeviceSet = fms.deviceSetRequests.load();
 
 		DispatchFirmwareEvent(R"({"event":"firmware_uploaded","deviceType":"edgecore_eap101"})");
 
 		Check(WaitUntil([&]() {
-				  return fms.unifiedCatalogRequests.load() > beforeUnified &&
+				  return fms.deviceSetRequests.load() > beforeDeviceSet &&
 						 DeviceTypeCache()->IsAcceptableDeviceType("discovered_ap_x1");
 			  }),
-			  "firmware_events must trigger immediate refresh via unified deviceTypeCatalog");
+			  "firmware_events must trigger immediate refresh via deviceSet=true");
 
 		Check(DeviceTypeCache()->IsAcceptableDeviceType("edgecore_eap101"),
 			  "cataloged deviceSet type must be accepted");
@@ -422,11 +380,11 @@ namespace {
 			fms.missingDeviceSetTypes = {"discovered_sw_y2"};
 		}
 
-		const int beforeUnified = fms.unifiedCatalogRequests.load();
+		const int beforeDeviceSet = fms.deviceSetRequests.load();
 		DispatchFirmwareEvent(R"({"event":"firmware_deleted","deviceType":"discovered_ap_x1"})");
 
 		Check(WaitUntil([&]() {
-				  return fms.unifiedCatalogRequests.load() > beforeUnified &&
+				  return fms.deviceSetRequests.load() > beforeDeviceSet &&
 						 DeviceTypeCache()->IsAcceptableDeviceType("discovered_sw_y2") &&
 						 !DeviceTypeCache()->IsAcceptableDeviceType("discovered_ap_x1");
 			  }),
@@ -441,30 +399,44 @@ namespace {
 	}
 
 	void TestFailedRefreshPreservesCacheAndRetries(MockFmsState &fms) {
-		auto checkFailure = [&](std::atomic<bool> &failQuery, const std::string &oldCatalogType,
+		auto checkFailure = [&](std::atomic<bool> &failFlag, const std::string &oldCatalogType,
 								const std::string &oldDiscoveredType, const std::string &nextType) {
 			{
 				std::lock_guard<std::mutex> lock(fms.mutex);
 				fms.deviceSetTypes = {"replacement_catalog"};
 				fms.missingDeviceSetTypes = {nextType};
 			}
-			failQuery = true;
-			const int before = fms.missingDeviceSetRequests.load();
+			failFlag = true;
+			const int before = fms.deviceSetRequests.load();
 			DispatchFirmwareEvent(R"({"eventType":"discovered_catalog_changed"})");
-			Check(WaitUntil([&]() { return fms.missingDeviceSetRequests.load() >= before + 2; }),
+			Check(WaitUntil([&]() { return fms.deviceSetRequests.load() >= before + 2; }),
 				  "failed refresh must retry without a second event");
 			Check(DeviceTypeCache()->AreAcceptableDeviceTypes({oldCatalogType, oldDiscoveredType}) &&
 					  !DeviceTypeCache()->IsAcceptableDeviceType(nextType),
 				  "failed refresh must keep the last complete cache");
-			failQuery = false;
+			failFlag = false;
 			Check(WaitUntil([&]() { return DeviceTypeCache()->IsAcceptableDeviceType(nextType); }),
 				  "retry must load the discovered type after FMS recovers");
 		};
 
-		fms.supportUnifiedCatalog = false;
-		checkFailure(fms.failMissingDeviceSet, "edgecore_eap101", "discovered_sw_y2", "next_discovery");
-		checkFailure(fms.failDeviceSet, "replacement_catalog", "next_discovery", "later_discovery");
-		fms.supportUnifiedCatalog = true;
+		checkFailure(fms.failDeviceSet, "edgecore_eap101", "discovered_sw_y2", "next_discovery");
+		checkFailure(fms.malformedDeviceSet, "replacement_catalog", "next_discovery", "later_discovery");
+
+		// Legacy FMS compatibility (without additive missingDeviceSet) still succeeds cleanly.
+		fms.omitMissingDeviceSet = true;
+		{
+			std::lock_guard<std::mutex> lock(fms.mutex);
+			fms.deviceSetTypes = {"legacy_only_ap"};
+			fms.missingDeviceSetTypes = {"ignored_missing"};
+		}
+		DispatchFirmwareEvent(R"({"eventType":"discovered_catalog_changed"})");
+		Check(WaitUntil([&]() {
+				  return DeviceTypeCache()->IsAcceptableDeviceType("legacy_only_ap") &&
+						 !DeviceTypeCache()->IsAcceptableDeviceType("ignored_missing");
+			  }),
+			  "legacy FMS response without missingDeviceSet must still populate deviceSet types");
+		fms.omitMissingDeviceSet = false;
+
 		{
 			std::lock_guard<std::mutex> lock(fms.mutex);
 			fms.deviceSetTypes = {"edgecore_eap101"};
