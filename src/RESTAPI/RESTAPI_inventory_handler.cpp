@@ -456,11 +456,6 @@ namespace OpenWifi {
 			Existing.devClass = NewObject.devClass;
 		}
 
-		if (RawObject->has("deviceType") && !NewObject.deviceType.empty() &&
-			NewObject.deviceType != Existing.deviceType) {
-			Existing.deviceType = NewObject.deviceType;
-		}
-
 		if (RawObject->has("state") && NewObject.state != Existing.state) {
 			Existing.state = NewObject.state;
 		}
@@ -481,7 +476,6 @@ namespace OpenWifi {
 		}
 
 		if (StorageService()->InventoryDB().UpdateRecord("id", Existing.info.id, Existing)) {
-			SerialNumberCache()->AddSerialNumber(SerialNumber, Existing.deviceType);
 			MoveUsage(StorageService()->PolicyDB(), DB_, FromPolicy, ToPolicy, Existing.info.id);
 			MoveUsage(StorageService()->LocationDB(), DB_, FromLocation, ToLocation,
 					  Existing.info.id);
@@ -521,7 +515,7 @@ namespace OpenWifi {
 			ProvObjects::InventoryTag NewObjectCreated;
 			DB_.GetRecord("id", Existing.info.id, NewObjectCreated);
 			Poco::JSON::Object Answer;
-			NewObjectCreated.to_json(Answer);
+			NewObject.to_json(Answer);
 			return ReturnObject(Answer);
 		}
 		InternalError(RESTAPI::Errors::RecordNotUpdated);
