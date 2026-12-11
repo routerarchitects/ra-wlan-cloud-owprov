@@ -78,20 +78,7 @@ namespace OpenWifi {
 													  const ProvObjects::ManagementPolicy &TargetPolicy,
 													  std::string &ErrorDescription) {
 		std::vector<ProvObjects::ManagementRole> Roles;
-		if (!AuthCache::GetInstance()->GetUserRoles(userId, Roles)) {
-			StorageService()->RolesDB().Iterate([&](const ProvObjects::ManagementRole &role) {
-				for (const auto &u : role.users) {
-					if (u == userId) {
-						Roles.push_back(role);
-						break;
-					}
-				}
-				return true;
-			});
-			if (!Roles.empty()) {
-				AuthCache::GetInstance()->SetUserRoles(userId, Roles);
-			}
-		}
+		AuthCache::GetInstance()->GetUserRoles(userId, Roles);
 
 		std::vector<ProvObjects::ManagementPolicy> requesterPolicies;
 		if (!venueId.empty()) {
@@ -101,11 +88,7 @@ namespace OpenWifi {
 					foundSpecificVenueRole = true;
 					ProvObjects::ManagementPolicy Policy;
 					if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-						if (StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
-							AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
-						} else {
-							continue;
-						}
+						continue;
 					}
 					requesterPolicies.push_back(Policy);
 				}
@@ -123,11 +106,7 @@ namespace OpenWifi {
 						if (AllowedVenues.find(venueId) != AllowedVenues.end()) {
 							ProvObjects::ManagementPolicy Policy;
 							if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-								if (StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
-									AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
-								} else {
-									continue;
-								}
+								continue;
 							}
 							requesterPolicies.push_back(Policy);
 						}
@@ -139,11 +118,7 @@ namespace OpenWifi {
 				if (role.entity == entityId && (role.venue.empty() || role.venue == "")) {
 					ProvObjects::ManagementPolicy Policy;
 					if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-						if (StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
-							AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
-						} else {
-							continue;
-						}
+						continue;
 					}
 					requesterPolicies.push_back(Policy);
 				}
@@ -180,28 +155,12 @@ namespace OpenWifi {
 											 const std::string &entityId,
 											 const std::string &venueId) {
 		std::vector<ProvObjects::ManagementRole> Roles;
-		if (!AuthCache::GetInstance()->GetUserRoles(userId, Roles)) {
-			StorageService()->RolesDB().Iterate([&](const ProvObjects::ManagementRole &role) {
-				for (const auto &u : role.users) {
-					if (u == userId) {
-						Roles.push_back(role);
-						break;
-					}
-				}
-				return true;
-			});
-			if (!Roles.empty()) {
-				AuthCache::GetInstance()->SetUserRoles(userId, Roles);
-			}
-		}
+		AuthCache::GetInstance()->GetUserRoles(userId, Roles);
 
 		auto roleAllowsRoleCreate = [](const ProvObjects::ManagementRole &role) -> bool {
 			ProvObjects::ManagementPolicy Policy;
 			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-				if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
-					return false;
-				}
-				AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
+				return false;
 			}
 			return PolicyGrants(Policy, "managementRole", "CREATE");
 		};
@@ -395,6 +354,7 @@ namespace OpenWifi {
 		std::vector<ProvObjects::ManagementRole> OriginalUpdatedRoles;
 
 		bool BatchFailed = false;
+		std::vector<std::string> AffectedUsers{UserId};
 		for (std::size_t idx = 0; idx < Scopes.size(); ++idx) {
 			ProvObjects::ManagementRole RoleForScope = NewObject;
 			RoleForScope.venue = Scopes[idx];
@@ -412,6 +372,7 @@ namespace OpenWifi {
 					BatchFailed = true;
 					break;
 				}
+				AffectedUsers.insert(AffectedUsers.end(), ExistingRole.users.begin(), ExistingRole.users.end());
 				OriginalUpdatedRoles.emplace_back(Snapshot);
 				SavedRoles.emplace_back(ExistingRole);
 				continue;
@@ -426,21 +387,26 @@ namespace OpenWifi {
 		}
 
 		if (BatchFailed) {
+			bool RollbackFailed = false;
 			for (auto it = NewlyCreatedRoles.rbegin(); it != NewlyCreatedRoles.rend(); ++it) {
 				if (!DB_.DeleteRecord("id", it->info.id)) {
+					RollbackFailed = true;
 					poco_error(Logger(), fmt::format("Rollback failed to delete newly created management role '{}' (user '{}', entity '{}', venue '{}').", it->info.id, UserId, it->entity, it->venue));
 				}
 			}
 			for (auto it = OriginalUpdatedRoles.rbegin(); it != OriginalUpdatedRoles.rend(); ++it) {
 				if (!DB_.UpdateRecord("id", it->info.id, *it)) {
+					RollbackFailed = true;
 					poco_error(Logger(), fmt::format("Rollback failed to restore original management role '{}' (user '{}', entity '{}', venue '{}').", it->info.id, UserId, it->entity, it->venue));
 				}
 			}
-			AuthCache::GetInstance()->Clear();
+			if (RollbackFailed) {
+				AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
+			}
 			return InternalError(RESTAPI::Errors::RecordNotCreated);
 		}
 
-		AuthCache::GetInstance()->Clear();
+		AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
 
 		// V2 always returns {"roles": [...]} envelope
 		Poco::JSON::Object Answer;
@@ -507,7 +473,7 @@ namespace OpenWifi {
 		if (!DB_.DeleteRecord("id", Existing.info.id)) {
 			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		}
-		AuthCache::GetInstance()->Clear();
+		AuthCache::GetInstance()->InvalidateUsers(Existing.users);
 		return OK();
 	}
 
@@ -605,7 +571,7 @@ namespace OpenWifi {
 		Existing.venue = EffectiveVenue;
 
 		if (DB_.UpdateRecord("id", UUID, Existing)) {
-			AuthCache::GetInstance()->Clear();
+			AuthCache::GetInstance()->InvalidateUsers(Existing.users);
 
 			ProvObjects::ManagementRole NewRecord;
 			DB_.GetRecord("id", UUID, NewRecord);

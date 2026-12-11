@@ -13,6 +13,7 @@
 //
 
 #include "StorageService.h"
+#include "framework/AuthCache.h"
 #include "RESTObjects/RESTAPI_ProvObjects.h"
 #include "fmt/format.h"
 #include "framework/orm.h"
@@ -973,7 +974,11 @@ namespace OpenWifi {
 			}
 			if (updated) {
 				P.info.modified = Utils::Now();
-				return PolicyDB().UpdateRecord("id", P.info.id, P);
+				if (PolicyDB().UpdateRecord("id", P.info.id, P)) {
+					AuthCache::GetInstance()->InvalidatePolicy(P.info.id);
+					return true;
+				}
+				return false;
 			}
 			return true;
 		};
