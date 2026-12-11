@@ -32,10 +32,7 @@ namespace OpenWifi {
 		auto policyAllowsGet = [&](const ProvObjects::ManagementRole &role, const std::string &resource) -> bool {
 			ProvObjects::ManagementPolicy Policy;
 			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-				if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
 					return false;
-				}
-				AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
 			}
 			return PolicyAllows(Policy, resource, Poco::Net::HTTPRequest::HTTP_GET);
 		};

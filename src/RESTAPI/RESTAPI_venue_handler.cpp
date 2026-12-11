@@ -189,10 +189,36 @@ namespace OpenWifi {
 			StorageService()->EntityDB().DeleteVenue("id", Existing.entity, UUID);
 
 		std::string WhereVenueRoles = "venue='" + ORM::Escape(UUID) + "'";
-		StorageService()->RolesDB().DeleteRecords(WhereVenueRoles);
-		AuthCache::GetInstance()->Clear();
+		std::vector<std::string> AffectedUsers;
+		constexpr uint64_t PageSize = 500;
+		uint64_t Offset = 0;
+		while (true) {
+			ManagementRoleDB::RecordVec DeletedRoles;
+			bool QuerySucceeded = false;
+			if (!StorageService()->RolesDB().GetRecords(Offset, PageSize, DeletedRoles, WhereVenueRoles, " ORDER BY id ASC ", &QuerySucceeded)) {
+				if (!QuerySucceeded) {
+					return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+				}
+				break;
+			}
+			if (DeletedRoles.empty()) {
+				break;
+			}
+			for (const auto &r : DeletedRoles) {
+				AffectedUsers.insert(AffectedUsers.end(), r.users.begin(), r.users.end());
+			}
+			if (DeletedRoles.size() < PageSize) {
+				break;
+			}
+			Offset += PageSize;
+		}
+		const bool rolesDeleted = StorageService()->RolesDB().DeleteRecords(WhereVenueRoles);
 
 		DB_.DeleteRecord("id", UUID);
+
+		if (rolesDeleted) {
+			AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
+		}
 
 		UpdateKafkaProvisioningObject(ProvisioningOperation::removal, Existing);
 

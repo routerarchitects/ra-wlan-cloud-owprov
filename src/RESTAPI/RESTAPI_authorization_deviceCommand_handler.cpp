@@ -173,15 +173,9 @@ namespace OpenWifi {
 			return ReturnObject(Answer);
 		}
 
-		// 7. Evaluate Policy on the matched role (via AuthCache, populating cache on miss)
+		// 7. Evaluate Policy on the matched role (via AuthCache)
 		ProvObjects::ManagementPolicy Policy;
-		bool policyLoaded = AuthCache::GetInstance()->GetPolicy(MatchingRole->managementPolicy, Policy);
-		if (!policyLoaded &&
-			StorageService()->PolicyDB().GetRecord("id", MatchingRole->managementPolicy, Policy)) {
-			AuthCache::GetInstance()->SetPolicy(MatchingRole->managementPolicy, Policy);
-			policyLoaded = true;
-		}
-		if (policyLoaded) {
+		if (AuthCache::GetInstance()->GetPolicy(MatchingRole->managementPolicy, Policy)) {
 
 			const std::string PolicyDisplayName =
 				Policy.info.name.empty() ? Policy.info.id : Policy.info.name;

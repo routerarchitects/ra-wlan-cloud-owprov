@@ -41,39 +41,9 @@
 
 using namespace std::chrono_literals;
 
+#include "framework/AuthCache.h"
+
 namespace OpenWifi {
-
-	class AuthCache {
-	  public:
-		static AuthCache *GetInstance() {
-			static AuthCache Instance;
-			return &Instance;
-		}
-
-		struct CachedUser {
-			std::vector<ProvObjects::ManagementRole> roles;
-			uint64_t lastFetched = 0;
-		};
-
-		bool GetUserRoles(const std::string &userId,
-						  std::vector<ProvObjects::ManagementRole> &roles);
-		void SetUserRoles(const std::string &userId,
-						  const std::vector<ProvObjects::ManagementRole> &roles);
-		bool GetPolicy(const std::string &policyId, ProvObjects::ManagementPolicy &policy);
-		void SetPolicy(const std::string &policyId, const ProvObjects::ManagementPolicy &policy);
-		void InvalidateUser(const std::string &userId);
-		void Clear();
-
-	  private:
-		AuthCache() = default;
-		~AuthCache() = default;
-		AuthCache(const AuthCache &) = delete;
-		AuthCache &operator=(const AuthCache &) = delete;
-
-		std::shared_mutex Mutex_;
-		std::map<std::string, CachedUser> Cache_;
-		std::map<std::string, ProvObjects::ManagementPolicy> Policies_;
-	};
 
 	class RESTAPIHandler : public Poco::Net::HTTPRequestHandler {
 	  public:

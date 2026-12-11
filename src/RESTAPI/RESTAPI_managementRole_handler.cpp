@@ -86,7 +86,7 @@ namespace OpenWifi {
 		if (!DB_.DeleteRecord("id", Existing.info.id)) {
 			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		}
-		AuthCache::GetInstance()->Clear();
+		AuthCache::GetInstance()->InvalidateUsers(Existing.users);
 		return OK();
 	}
 
@@ -133,20 +133,7 @@ namespace OpenWifi {
 													  const ProvObjects::ManagementPolicy &TargetPolicy,
 													  std::string &ErrorDescription) {
 		std::vector<ProvObjects::ManagementRole> Roles;
-		if (!AuthCache::GetInstance()->GetUserRoles(userId, Roles)) {
-			StorageService()->RolesDB().Iterate([&](const ProvObjects::ManagementRole &role) {
-				for (const auto &u : role.users) {
-					if (u == userId) {
-						Roles.push_back(role);
-						break;
-					}
-				}
-				return true;
-			});
-			if (!Roles.empty()) {
-				AuthCache::GetInstance()->SetUserRoles(userId, Roles);
-			}
-		}
+		AuthCache::GetInstance()->GetUserRoles(userId, Roles);
 
 		std::vector<ProvObjects::ManagementPolicy> requesterPolicies;
 		if (!venueId.empty()) {
@@ -156,11 +143,7 @@ namespace OpenWifi {
 					foundSpecificVenueRole = true;
 					ProvObjects::ManagementPolicy Policy;
 					if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-						if (StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
-							AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
-						} else {
-							continue;
-						}
+						continue;
 					}
 					requesterPolicies.push_back(Policy);
 				}
@@ -178,11 +161,7 @@ namespace OpenWifi {
 						if (AllowedVenues.find(venueId) != AllowedVenues.end()) {
 							ProvObjects::ManagementPolicy Policy;
 							if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-								if (StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
-									AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
-								} else {
-									continue;
-								}
+								continue;
 							}
 							requesterPolicies.push_back(Policy);
 						}
@@ -194,11 +173,7 @@ namespace OpenWifi {
 				if (role.entity == entityId && (role.venue.empty() || role.venue == "")) {
 					ProvObjects::ManagementPolicy Policy;
 					if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-						if (StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
-							AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
-						} else {
-							continue;
-						}
+						continue;
 					}
 					requesterPolicies.push_back(Policy);
 				}
@@ -236,17 +211,6 @@ namespace OpenWifi {
 	}
 
 	static bool FindExactExistingRole(ManagementRoleDB &DB, const std::string &userId, const std::string &entityId, const std::string &venueId, ProvObjects::ManagementRole &ExistingRole) {
-		std::vector<ProvObjects::ManagementRole> Roles;
-		if (AuthCache::GetInstance()->GetUserRoles(userId, Roles)) {
-			for (const auto &role : Roles) {
-				if (role.entity == entityId && role.venue == venueId) {
-					ExistingRole = role;
-					return true;
-				}
-			}
-			return false;
-		}
-
 		ManagementRoleDB::RecordVec DB_Roles;
 		std::string WhereClause = "entity='" + ORM::Escape(entityId) + "' and venue='" + ORM::Escape(venueId) + "' and users LIKE '%" + ORM::Escape(userId) + "%'";
 		if (DB.GetRecords(0, 100, DB_Roles, WhereClause)) {
@@ -334,7 +298,7 @@ namespace OpenWifi {
 			if (!DB_.UpdateRecord("id", ExistingRole.info.id, ExistingRole)) {
 				return InternalError(RESTAPI::Errors::RecordNotUpdated);
 			}
-			AuthCache::GetInstance()->Clear();
+			AuthCache::GetInstance()->InvalidateUsers(ExistingRole.users);
 			Poco::JSON::Object Answer;
 			ExistingRole.to_json(Answer);
 			return ReturnObject(Answer);
@@ -344,7 +308,7 @@ namespace OpenWifi {
 			return InternalError(RESTAPI::Errors::RecordNotCreated);
 		}
 
-		AuthCache::GetInstance()->Clear();
+		AuthCache::GetInstance()->InvalidateUsers(NewObject.users);
 
 		Poco::JSON::Object Answer;
 		NewObject.to_json(Answer);
@@ -440,7 +404,7 @@ namespace OpenWifi {
 		Existing.venue = EffectiveVenue;
 
 		if (DB_.UpdateRecord("id", UUID, Existing)) {
-			AuthCache::GetInstance()->Clear();
+			AuthCache::GetInstance()->InvalidateUsers(Existing.users);
 
 			ProvObjects::ManagementRole NewRecord;
 			DB_.GetRecord("id", UUID, NewRecord);

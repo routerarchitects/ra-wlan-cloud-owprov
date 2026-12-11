@@ -109,6 +109,7 @@ add_executable(owprov
         src/framework/WebSocketLogger.h
         src/framework/RESTAPI_GenericServerAccounting.h
         src/framework/CIDR.h
+        src/framework/AuthCache.cpp
         src/framework/RESTAPI_Handler.cpp
         src/framework/RESTAPI_Handler.h
         src/framework/RESTAPI_ExtServer.h
@@ -405,6 +406,8 @@ add_executable(inventory_lifecycle_integration_test
         src/framework/ALBserver.cpp
         src/framework/EventBusManager.cpp
         src/framework/KafkaManager.cpp
+        src/framework/AuthCache.cpp
+        src/framework/RedisCache.cpp
         src/framework/RESTAPI_Handler.cpp
         src/framework/ServiceRegistry.cpp
         src/framework/SubSystemServer.cpp
@@ -471,6 +474,8 @@ add_executable(device_type_cache_integration_test
         src/framework/EventBusManager.cpp
         src/framework/KafkaManager.cpp
         src/framework/OpenAPIRequests.cpp
+        src/framework/AuthCache.cpp
+        src/framework/RedisCache.cpp
         src/framework/RESTAPI_Handler.cpp
         src/framework/ServiceRegistry.cpp
         src/framework/SubSystemServer.cpp
@@ -534,6 +539,8 @@ add_executable(inventory_list_test
         src/RESTAPI/RESTAPI_inventory_list_handler.cpp
         src/StorageService.cpp
         src/SerialNumberCache.cpp
+        src/framework/AuthCache.cpp
+        src/framework/RedisCache.cpp
         src/framework/RESTAPI_Handler.cpp
         src/framework/KafkaManager.cpp
         src/framework/EventBusManager.cpp
