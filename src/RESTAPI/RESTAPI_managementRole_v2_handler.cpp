@@ -354,6 +354,7 @@ namespace OpenWifi {
 		std::vector<ProvObjects::ManagementRole> OriginalUpdatedRoles;
 
 		bool BatchFailed = false;
+		bool MutationApplied = false;
 		std::vector<std::string> AffectedUsers{UserId};
 		for (std::size_t idx = 0; idx < Scopes.size(); ++idx) {
 			ProvObjects::ManagementRole RoleForScope = NewObject;
@@ -372,6 +373,7 @@ namespace OpenWifi {
 					BatchFailed = true;
 					break;
 				}
+				MutationApplied = true;
 				AffectedUsers.insert(AffectedUsers.end(), ExistingRole.users.begin(), ExistingRole.users.end());
 				OriginalUpdatedRoles.emplace_back(Snapshot);
 				SavedRoles.emplace_back(ExistingRole);
@@ -382,25 +384,23 @@ namespace OpenWifi {
 				BatchFailed = true;
 				break;
 			}
+			MutationApplied = true;
 			NewlyCreatedRoles.emplace_back(RoleForScope);
 			SavedRoles.emplace_back(RoleForScope);
 		}
 
 		if (BatchFailed) {
-			bool RollbackFailed = false;
 			for (auto it = NewlyCreatedRoles.rbegin(); it != NewlyCreatedRoles.rend(); ++it) {
 				if (!DB_.DeleteRecord("id", it->info.id)) {
-					RollbackFailed = true;
 					poco_error(Logger(), fmt::format("Rollback failed to delete newly created management role '{}' (user '{}', entity '{}', venue '{}').", it->info.id, UserId, it->entity, it->venue));
 				}
 			}
 			for (auto it = OriginalUpdatedRoles.rbegin(); it != OriginalUpdatedRoles.rend(); ++it) {
 				if (!DB_.UpdateRecord("id", it->info.id, *it)) {
-					RollbackFailed = true;
 					poco_error(Logger(), fmt::format("Rollback failed to restore original management role '{}' (user '{}', entity '{}', venue '{}').", it->info.id, UserId, it->entity, it->venue));
 				}
 			}
-			if (RollbackFailed) {
+			if (MutationApplied) {
 				AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
 			}
 			return InternalError(RESTAPI::Errors::RecordNotCreated);

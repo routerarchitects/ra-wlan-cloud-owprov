@@ -498,6 +498,9 @@ jobs:
           docker exec -i postgres psql -v ON_ERROR_STOP=1 -U owprov -d owprov < migrations/001_inventory_serial_canonical_unique_idx.sql
           echo "Pre-deployment database migration completed successfully."
 
+      - name: Test shared AuthCache across two OWPROV instances
+        run: bash tests/lab_tests/auth_cache_test.sh
+
       # ── Start owprov container ────────────────────────────────────────────────
       - name: Start owprov container
         run: |
