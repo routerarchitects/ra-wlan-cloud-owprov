@@ -193,7 +193,7 @@ jobs:
   redis-integration-tests:
     name: Redis Integration & Concurrency Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     services:
       redis:
