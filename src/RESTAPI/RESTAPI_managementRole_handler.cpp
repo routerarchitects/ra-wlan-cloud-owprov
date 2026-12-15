@@ -211,6 +211,17 @@ namespace OpenWifi {
 	}
 
 	static bool FindExactExistingRole(ManagementRoleDB &DB, const std::string &userId, const std::string &entityId, const std::string &venueId, ProvObjects::ManagementRole &ExistingRole) {
+		std::vector<ProvObjects::ManagementRole> Roles;
+		if (AuthCache::GetInstance()->GetUserRoles(userId, Roles)) {
+			for (const auto &role : Roles) {
+				if (role.entity == entityId && role.venue == venueId) {
+					ExistingRole = role;
+					return true;
+				}
+			}
+			return false;
+		}
+
 		ManagementRoleDB::RecordVec DB_Roles;
 		std::string WhereClause = "entity='" + ORM::Escape(entityId) + "' and venue='" + ORM::Escape(venueId) + "' and users LIKE '%" + ORM::Escape(userId) + "%'";
 		if (DB.GetRecords(0, 100, DB_Roles, WhereClause)) {
