@@ -224,6 +224,11 @@ namespace OpenWifi {
 		}
 
 		if (RawObject->has("configuration")) {
+			if (NewObject.configuration.empty() && !Existing.configuration.empty() &&
+				!GetBoolParameter("allowEmptyConfiguration", false)) {
+				poco_warning(Logger(), "Configuration update rejected: empty configuration cannot overwrite existing sections");
+				return BadRequest(RESTAPI::Errors::ConfigBlockInvalid);
+			}
 			Existing.configuration = NewObject.configuration;
 		}
 

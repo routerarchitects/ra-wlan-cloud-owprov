@@ -3327,6 +3327,13 @@ paths:
               - SWITCH
           required: false
           default: AP
+        - in: query
+          name: allowEmptyConfiguration
+          description: Optional flag that permits an explicitly requested empty configuration array to replace and remove all existing configuration sections. When omitted or false, overwriting non-empty sections with an empty configuration array is rejected.
+          schema:
+            type: boolean
+            default: false
+          required: false
       requestBody:
         description: Information used to modify the new entity
         content:
