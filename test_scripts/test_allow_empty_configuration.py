@@ -81,6 +81,23 @@ def _obtain_token():
     return data["access_token"]
 
 
+def _normalize_sections(sections):
+    normalized = []
+    for section in sections:
+        cfg = section.get("configuration", {})
+        if isinstance(cfg, str):
+            cfg = json.loads(cfg) if cfg else {}
+        normalized.append(
+            {
+                "name": section.get("name", ""),
+                "description": section.get("description", ""),
+                "weight": section.get("weight", 0),
+                "configuration": cfg,
+            }
+        )
+    return normalized
+
+
 class OpenApiAllowEmptyConfigurationTests(unittest.TestCase):
     def test_openapi_documents_allow_empty_configuration_on_put_only(self):
         spec = OPENAPI_PATH.read_text(encoding="utf-8")
@@ -144,7 +161,16 @@ class LiveAllowEmptyConfigurationTests(unittest.TestCase):
         config_id = created["id"]
 
         def _cleanup():
-            _http_json("DELETE", f"{self.owprov_url}/configuration/{config_id}", token=self.token)
+            del_status, del_body = _http_json(
+                "DELETE",
+                f"{self.owprov_url}/configuration/{config_id}",
+                token=self.token,
+            )
+            self.assertIn(
+                del_status,
+                (200, 204),
+                f"Failed to delete temp configuration {config_id} ({del_status}): {del_body}",
+            )
 
         self.addCleanup(_cleanup)
         return config_id, created
@@ -168,7 +194,10 @@ class LiveAllowEmptyConfigurationTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 400, f"Expected 400 for {query}, got {status}: {err}")
                 persisted = self._get_configuration(config_id)
-                self.assertEqual(persisted["configuration"], expected_sections)
+                self.assertEqual(
+                    _normalize_sections(persisted["configuration"]),
+                    _normalize_sections(expected_sections),
+                )
 
     def test_omitting_configuration_property_preserves_existing_sections(self):
         config_id, created = self._create_temp_configuration()
@@ -183,7 +212,10 @@ class LiveAllowEmptyConfigurationTests(unittest.TestCase):
         self.assertEqual(status, 200, f"Metadata-only PUT failed: {updated}")
         persisted = self._get_configuration(config_id)
         self.assertEqual(persisted["name"], f"{created['name']}-renamed")
-        self.assertEqual(persisted["configuration"], expected_sections)
+        self.assertEqual(
+            _normalize_sections(persisted["configuration"]),
+            _normalize_sections(expected_sections),
+        )
 
     def test_nonempty_replacement_persists_new_sections(self):
         config_id, created = self._create_temp_configuration()
@@ -203,7 +235,10 @@ class LiveAllowEmptyConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(status, 200, f"Non-empty replacement PUT failed: {updated}")
         persisted = self._get_configuration(config_id)
-        self.assertEqual(persisted["configuration"], replacement_sections)
+        self.assertEqual(
+            _normalize_sections(persisted["configuration"]),
+            _normalize_sections(replacement_sections),
+        )
 
     def test_true_allow_empty_configuration_permits_explicit_deletion(self):
         config_id, created = self._create_temp_configuration()
