@@ -167,27 +167,6 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::VenueDeleteRequiresSubscriberApi);
 		}
 
-		if (!Existing.contacts.empty()) {
-			for (const auto &contact_uuid : Existing.contacts)
-				StorageService()->ContactDB().DeleteInUse(
-					"id", contact_uuid, StorageService()->VenueDB().Prefix(), UUID);
-		}
-		if (!Existing.location.empty())
-			StorageService()->LocationDB().DeleteInUse("id", Existing.location,
-													   StorageService()->VenueDB().Prefix(), UUID);
-		if (!Existing.managementPolicy.empty())
-			StorageService()->PolicyDB().DeleteInUse("id", Existing.managementPolicy,
-													 StorageService()->VenueDB().Prefix(), UUID);
-		if (!Existing.deviceConfiguration.empty()) {
-			for (auto &configuration_uuid : Existing.deviceConfiguration)
-				StorageService()->ConfigurationDB().DeleteInUse(
-					"id", configuration_uuid, StorageService()->VenueDB().Prefix(), UUID);
-		}
-		if (!Existing.parent.empty())
-			StorageService()->VenueDB().DeleteChild("id", Existing.parent, UUID);
-		if (!Existing.entity.empty())
-			StorageService()->EntityDB().DeleteVenue("id", Existing.entity, UUID);
-
 		std::string WhereVenueRoles = "venue='" + ORM::Escape(UUID) + "'";
 		std::vector<std::string> AffectedUsers;
 		constexpr uint64_t PageSize = 500;
@@ -212,6 +191,28 @@ namespace OpenWifi {
 			}
 			Offset += PageSize;
 		}
+
+		if (!Existing.contacts.empty()) {
+			for (const auto &contact_uuid : Existing.contacts)
+				StorageService()->ContactDB().DeleteInUse(
+					"id", contact_uuid, StorageService()->VenueDB().Prefix(), UUID);
+		}
+		if (!Existing.location.empty())
+			StorageService()->LocationDB().DeleteInUse("id", Existing.location,
+													   StorageService()->VenueDB().Prefix(), UUID);
+		if (!Existing.managementPolicy.empty())
+			StorageService()->PolicyDB().DeleteInUse("id", Existing.managementPolicy,
+													 StorageService()->VenueDB().Prefix(), UUID);
+		if (!Existing.deviceConfiguration.empty()) {
+			for (auto &configuration_uuid : Existing.deviceConfiguration)
+				StorageService()->ConfigurationDB().DeleteInUse(
+					"id", configuration_uuid, StorageService()->VenueDB().Prefix(), UUID);
+		}
+		if (!Existing.parent.empty())
+			StorageService()->VenueDB().DeleteChild("id", Existing.parent, UUID);
+		if (!Existing.entity.empty())
+			StorageService()->EntityDB().DeleteVenue("id", Existing.entity, UUID);
+
 		const bool rolesDeleted = StorageService()->RolesDB().DeleteRecords(WhereVenueRoles);
 
 		DB_.DeleteRecord("id", UUID);
