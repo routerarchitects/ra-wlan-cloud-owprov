@@ -1,95 +1,87 @@
 #!/usr/bin/env python3
-"""Regression tests for allowEmptyConfiguration on PUT /configuration/{uuid}."""
+"""OpenAPI contract and live integration tests for PUT /configuration/{uuid} allowEmptyConfiguration.
+
+Usage:
+  1. OpenAPI documentation check only (no running server required):
+       python3 test_scripts/test_allow_empty_configuration.py -v
+
+  2. Live OWPROV integration tests (requires a running owprov + owsec instance):
+       OWPROV_URL=https://localhost:16005/api/v1 \\
+       OWSEC_URL=https://localhost:16001/api/v1 \\
+       OWSEC_USERNAME=<admin-email> \\
+       OWSEC_PASSWORD=<password> \\
+       OWPROV_REQUIRE_LIVE=1 \\
+       python3 test_scripts/test_allow_empty_configuration.py -v
+
+     Alternatively, pass a pre-obtained bearer token via OWPROV_TOKEN=<token>.
+"""
 
 import json
+import os
 import pathlib
 import re
+import ssl
 import unittest
+import uuid
 from urllib import error, request
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 OPENAPI_PATH = REPO_ROOT / "openapi" / "owprov.yaml"
-HANDLER_PATH = REPO_ROOT / "src" / "RESTAPI" / "RESTAPI_configurations_handler.cpp"
 
 
-def simulate_configuration_put(existing, payload, allow_empty_configuration=False):
-    """Mirror RESTAPI_configurations_handler::DoPut configuration update rules."""
-    updated = {
-        "info": existing["info"],
-        "deviceTypes": list(existing["deviceTypes"]),
-        "configuration": list(existing["configuration"]),
-    }
-
-    if payload.get("deviceTypes"):
-        updated["deviceTypes"] = list(payload["deviceTypes"])
-
-    if "configuration" in payload:
-        new_cfg = payload["configuration"]
-        if len(new_cfg) == 0 and len(existing["configuration"]) > 0 and not allow_empty_configuration:
-            return 400, "ConfigBlockInvalid", existing
-        updated["configuration"] = list(new_cfg)
-
-    return 200, "OK", updated
+def _ssl_context():
+    if os.environ.get("OWPROV_INSECURE", "1").lower() in ("1", "true", "yes"):
+        return ssl._create_unverified_context()
+    return ssl.create_default_context()
 
 
-class AllowEmptyConfigurationTests(unittest.TestCase):
-    def setUp(self):
-        self.existing = {
-            "info": {"name": "Office AP"},
-            "deviceTypes": ["tplink_archer-ax23-v1"],
-            "configuration": [{"name": "Services", "weight": 1, "configuration": {"ssh": {"port": 22}}}],
-        }
+def _http_json(method, url, body=None, token=None):
+    headers = {"Accept": "application/json"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
-    def test_omitted_allow_empty_rejects_empty_replacement(self):
-        status, err, after = simulate_configuration_put(
-            self.existing,
-            {"configuration": []},
-            allow_empty_configuration=False,
-        )
-        self.assertEqual(status, 400)
-        self.assertEqual(err, "ConfigBlockInvalid")
-        self.assertEqual(after["configuration"], self.existing["configuration"])
+    req = request.Request(url, data=data, headers=headers, method=method)
+    ctx = _ssl_context()
+    try:
+        with request.urlopen(req, context=ctx, timeout=15) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except error.HTTPError as exc:
+        raw = exc.read().decode("utf-8")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": raw}
+        return exc.code, parsed
 
-    def test_false_allow_empty_rejects_empty_replacement(self):
-        status, err, after = simulate_configuration_put(
-            self.existing,
-            {"configuration": []},
-            allow_empty_configuration=False,
-        )
-        self.assertEqual(status, 400)
-        self.assertEqual(err, "ConfigBlockInvalid")
-        self.assertEqual(after["configuration"], self.existing["configuration"])
 
-    def test_true_allow_empty_permits_deliberate_deletion(self):
-        status, _, after = simulate_configuration_put(
-            self.existing,
-            {"configuration": []},
-            allow_empty_configuration=True,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(after["configuration"], [])
+def _obtain_token():
+    token = os.environ.get("OWPROV_TOKEN", "").strip()
+    if token:
+        return token
 
-    def test_nonempty_replacement_remains_supported(self):
-        new_sections = [{"name": "Metrics", "weight": 1, "configuration": {"statistics": {"interval": 60}}}]
-        status, _, after = simulate_configuration_put(
-            self.existing,
-            {"configuration": new_sections},
-            allow_empty_configuration=False,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(after["configuration"], new_sections)
+    username = os.environ.get("OWSEC_USERNAME", "").strip()
+    password = os.environ.get("OWSEC_PASSWORD", "").strip()
+    if not username or not password:
+        return None
 
-    def test_omitted_configuration_preserves_existing_sections(self):
-        status, _, after = simulate_configuration_put(
-            self.existing,
-            {"deviceTypes": ["linksys_e8450-ubi"]},
-            allow_empty_configuration=False,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(after["configuration"], self.existing["configuration"])
-        self.assertEqual(after["deviceTypes"], ["linksys_e8450-ubi"])
+    owsec_url = os.environ.get("OWSEC_URL", "https://localhost:16001/api/v1").rstrip("/")
+    status, data = _http_json(
+        "POST",
+        f"{owsec_url}/oauth2",
+        {"userId": username, "password": password},
+    )
+    if status != 200 or not data.get("access_token"):
+        raise RuntimeError(f"Failed to authenticate with OWSEC ({status}): {data}")
+    return data["access_token"]
 
+
+class OpenApiAllowEmptyConfigurationTests(unittest.TestCase):
     def test_openapi_documents_allow_empty_configuration_on_put_only(self):
         spec = OPENAPI_PATH.read_text(encoding="utf-8")
         put_section_match = re.search(
@@ -105,18 +97,126 @@ class AllowEmptyConfigurationTests(unittest.TestCase):
         self.assertIn("required: false", put_section)
 
         post_section_match = re.search(
-            r"operationId:\s*createConfiguration.*?(?=^\s{4}put:)",
+            r"operationId:\s*createConfiguration\b.*?(?=^\s{4}put:)",
             spec,
             flags=re.DOTALL | re.MULTILINE,
         )
         self.assertIsNotNone(post_section_match, "createConfiguration POST operation not found in openapi/owprov.yaml")
         self.assertNotIn("allowEmptyConfiguration", post_section_match.group(0))
 
-    def test_backend_handler_checks_allow_empty_configuration(self):
-        cpp = HANDLER_PATH.read_text(encoding="utf-8")
-        self.assertIn('GetBoolParameter("allowEmptyConfiguration", false)', cpp)
-        self.assertIn('RawObject->has("configuration")', cpp)
-        self.assertIn("NewObject.configuration.empty() && !Existing.configuration.empty()", cpp)
+
+class LiveAllowEmptyConfigurationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.owprov_url = os.environ.get("OWPROV_URL", "https://localhost:16005/api/v1").rstrip("/")
+        cls.token = _obtain_token()
+        if not cls.token:
+            msg = (
+                "Live OWPROV integration tests skipped: set OWPROV_TOKEN or "
+                "OWSEC_USERNAME + OWSEC_PASSWORD (and OWPROV_REQUIRE_LIVE=1 to enforce)."
+            )
+            if os.environ.get("OWPROV_REQUIRE_LIVE", "").lower() in ("1", "true", "yes"):
+                raise RuntimeError(msg)
+            raise unittest.SkipTest(msg)
+
+    def _create_temp_configuration(self):
+        initial_sections = [
+            {
+                "name": "Services",
+                "weight": 1,
+                "configuration": {"services": {"ssh": {"port": 22}}},
+            }
+        ]
+        payload = {
+            "name": f"it-allow-empty-{uuid.uuid4().hex[:8]}",
+            "description": "Integration test temporary configuration",
+            "deviceTypes": ["tplink_archer-ax23-v1"],
+            "deviceGroup": "ap",
+            "configuration": initial_sections,
+        }
+        status, created = _http_json(
+            "POST",
+            f"{self.owprov_url}/configuration/0?deviceType=AP",
+            payload,
+            token=self.token,
+        )
+        self.assertEqual(status, 200, f"Failed to create temp configuration: {created}")
+        config_id = created["id"]
+
+        def _cleanup():
+            _http_json("DELETE", f"{self.owprov_url}/configuration/{config_id}", token=self.token)
+
+        self.addCleanup(_cleanup)
+        return config_id, created
+
+    def _get_configuration(self, config_id):
+        status, record = _http_json("GET", f"{self.owprov_url}/configuration/{config_id}", token=self.token)
+        self.assertEqual(status, 200, f"Failed to fetch configuration {config_id}: {record}")
+        return record
+
+    def test_omitted_and_false_reject_empty_replacement_and_preserve_stored_sections(self):
+        config_id, created = self._create_temp_configuration()
+        expected_sections = created["configuration"]
+
+        for query in ("deviceType=AP", "deviceType=AP&allowEmptyConfiguration=false"):
+            with self.subTest(query=query):
+                status, err = _http_json(
+                    "PUT",
+                    f"{self.owprov_url}/configuration/{config_id}?{query}",
+                    {"name": created["name"], "configuration": []},
+                    token=self.token,
+                )
+                self.assertEqual(status, 400, f"Expected 400 for {query}, got {status}: {err}")
+                persisted = self._get_configuration(config_id)
+                self.assertEqual(persisted["configuration"], expected_sections)
+
+    def test_omitting_configuration_property_preserves_existing_sections(self):
+        config_id, created = self._create_temp_configuration()
+        expected_sections = created["configuration"]
+
+        status, updated = _http_json(
+            "PUT",
+            f"{self.owprov_url}/configuration/{config_id}?deviceType=AP",
+            {"name": f"{created['name']}-renamed", "description": "metadata-only update"},
+            token=self.token,
+        )
+        self.assertEqual(status, 200, f"Metadata-only PUT failed: {updated}")
+        persisted = self._get_configuration(config_id)
+        self.assertEqual(persisted["name"], f"{created['name']}-renamed")
+        self.assertEqual(persisted["configuration"], expected_sections)
+
+    def test_nonempty_replacement_persists_new_sections(self):
+        config_id, created = self._create_temp_configuration()
+        replacement_sections = [
+            {
+                "name": "Metrics",
+                "weight": 1,
+                "configuration": {"metrics": {"statistics": {"interval": 60}}},
+            }
+        ]
+
+        status, updated = _http_json(
+            "PUT",
+            f"{self.owprov_url}/configuration/{config_id}?deviceType=AP",
+            {"name": created["name"], "configuration": replacement_sections},
+            token=self.token,
+        )
+        self.assertEqual(status, 200, f"Non-empty replacement PUT failed: {updated}")
+        persisted = self._get_configuration(config_id)
+        self.assertEqual(persisted["configuration"], replacement_sections)
+
+    def test_true_allow_empty_configuration_permits_explicit_deletion(self):
+        config_id, created = self._create_temp_configuration()
+
+        status, updated = _http_json(
+            "PUT",
+            f"{self.owprov_url}/configuration/{config_id}?deviceType=AP&allowEmptyConfiguration=true",
+            {"name": created["name"], "configuration": []},
+            token=self.token,
+        )
+        self.assertEqual(status, 200, f"Explicit empty deletion PUT failed: {updated}")
+        persisted = self._get_configuration(config_id)
+        self.assertEqual(persisted["configuration"], [])
 
 
 if __name__ == "__main__":
