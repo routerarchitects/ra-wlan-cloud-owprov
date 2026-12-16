@@ -55,32 +55,16 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::StillInUse);
 		}
 
-		std::vector<std::string> AffectedUsers;
 		try {
 			auto tx = StorageService()->BeginTransaction();
 
-			std::string WhereRoles = "entity='" + ORM::Escape(UUID) + "'";
-			constexpr uint64_t PageSize = 500;
-			uint64_t Offset = 0;
-			while (true) {
-				ManagementRoleDB::RecordVec DeletedRoles;
-				if (!StorageService()->RolesDB().GetRecords(tx, Offset, PageSize, DeletedRoles, WhereRoles, " ORDER BY id ASC ") ||
-					DeletedRoles.empty()) {
-					break;
-				}
-				for (const auto &r : DeletedRoles) {
-					AffectedUsers.insert(AffectedUsers.end(), r.users.begin(), r.users.end());
-				}
-				if (DeletedRoles.size() < PageSize) {
-					break;
-				}
-				Offset += PageSize;
-			}
-			if (!StorageService()->RolesDB().DeleteRecordsUnsafe(tx, WhereRoles, [AffectedUsers]() {
-					AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
-				})) {
+			std::vector<std::string> AffectedUsers;
+			if (!StorageService()->RolesDB().DeleteByFieldReturningUsers(&tx, "entity", UUID, AffectedUsers)) {
 				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 			}
+			tx.AfterCommit([AffectedUsers]() {
+				AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
+			});
 
 			MoveUsage(StorageService()->PolicyDB(), DB_, Existing.managementPolicy, "",
 					  Existing.info.id);

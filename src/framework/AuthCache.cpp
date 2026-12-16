@@ -33,6 +33,28 @@ namespace OpenWifi {
 			return "auth-cache:rbac-policy:" + policyId;
 		}
 
+		bool HasString(const Poco::JSON::Object::Ptr &obj, const char *key, bool allowEmpty) {
+			return obj->has(key) && !obj->isNull(key) && obj->get(key).isString() &&
+				   (allowEmpty || !obj->getValue<std::string>(key).empty());
+		}
+
+		bool HasStringArray(const Poco::JSON::Object::Ptr &obj, const char *key, bool allowEmpty) {
+			if (!obj->isArray(key)) {
+				return false;
+			}
+			auto arr = obj->getArray(key);
+			if (arr.isNull() || (!allowEmpty && arr->size() == 0)) {
+				return false;
+			}
+			for (size_t i = 0; i < arr->size(); ++i) {
+				const auto &e = arr->get(static_cast<unsigned int>(i));
+				if (e.isEmpty() || !e.isString()) {
+					return false;
+				}
+			}
+			return true;
+		}
+
 		bool DeserializeRoles(const std::string &raw,
 							  const std::string &expectedUserId,
 							  std::vector<ProvObjects::ManagementRole> &roles) {
@@ -48,7 +70,12 @@ namespace OpenWifi {
 				out.reserve(arr->size());
 				for (size_t i = 0; i < arr->size(); ++i) {
 					auto roleObj = arr->getObject(static_cast<unsigned int>(i));
-					if (roleObj.isNull()) {
+					if (roleObj.isNull() ||
+						!HasString(roleObj, "id", false) ||
+						!HasString(roleObj, "managementPolicy", false) ||
+						!HasString(roleObj, "entity", true) ||
+						!HasString(roleObj, "venue", true) ||
+						!HasStringArray(roleObj, "users", false)) {
 						return false;
 					}
 					ProvObjects::ManagementRole role;
@@ -99,8 +126,19 @@ namespace OpenWifi {
 					return false;
 				}
 				auto policyObj = obj->getObject("policy");
-				if (policyObj.isNull()) {
+				if (policyObj.isNull() ||
+					!HasString(policyObj, "id", false) ||
+					!policyObj->isArray("entries")) {
 					return false;
+				}
+				auto entriesArr = policyObj->getArray("entries");
+				for (size_t i = 0; i < entriesArr->size(); ++i) {
+					auto entryObj = entriesArr->getObject(static_cast<unsigned int>(i));
+					if (entryObj.isNull() ||
+						!HasStringArray(entryObj, "resources", true) ||
+						!HasStringArray(entryObj, "access", true)) {
+						return false;
+					}
 				}
 				ProvObjects::ManagementPolicy parsedPolicy;
 				if (!parsedPolicy.from_json(policyObj) || parsedPolicy.info.id != expectedPolicyId) {
@@ -144,17 +182,7 @@ namespace OpenWifi {
 			}
 		}
 
-		const bool readOk = StorageService()->RolesDB().Iterate(
-			[&](const ProvObjects::ManagementRole &role) {
-				for (const auto &user : role.users) {
-					if (user == userId) {
-						roles.push_back(role);
-						break;
-					}
-				}
-				return true;
-			},
-			"", ORM::ReadErrors::Propagate);
+		const bool readOk = StorageService()->RolesDB().GetRolesByUser(userId, roles, ORM::ReadErrors::Propagate);
 		if (!readOk) {
 			if (errors == ORM::ReadErrors::Propagate) {
 				throw ORM::ReadFailure();

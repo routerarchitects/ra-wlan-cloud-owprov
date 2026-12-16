@@ -167,31 +167,6 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::VenueDeleteRequiresSubscriberApi);
 		}
 
-		std::string WhereVenueRoles = "venue='" + ORM::Escape(UUID) + "'";
-		std::vector<std::string> AffectedUsers;
-		constexpr uint64_t PageSize = 500;
-		uint64_t Offset = 0;
-		while (true) {
-			ManagementRoleDB::RecordVec DeletedRoles;
-			bool QuerySucceeded = false;
-			if (!StorageService()->RolesDB().GetRecords(Offset, PageSize, DeletedRoles, WhereVenueRoles, " ORDER BY id ASC ", &QuerySucceeded)) {
-				if (!QuerySucceeded) {
-					return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
-				}
-				break;
-			}
-			if (DeletedRoles.empty()) {
-				break;
-			}
-			for (const auto &r : DeletedRoles) {
-				AffectedUsers.insert(AffectedUsers.end(), r.users.begin(), r.users.end());
-			}
-			if (DeletedRoles.size() < PageSize) {
-				break;
-			}
-			Offset += PageSize;
-		}
-
 		if (!Existing.contacts.empty()) {
 			for (const auto &contact_uuid : Existing.contacts)
 				StorageService()->ContactDB().DeleteInUse(
@@ -213,13 +188,14 @@ namespace OpenWifi {
 		if (!Existing.entity.empty())
 			StorageService()->EntityDB().DeleteVenue("id", Existing.entity, UUID);
 
-		const bool rolesDeleted = StorageService()->RolesDB().DeleteRecords(WhereVenueRoles);
+		std::vector<std::string> AffectedUsers;
+		if (!StorageService()->RolesDB().DeleteByFieldReturningUsers(
+				nullptr, "venue", UUID, AffectedUsers)) {
+			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+		}
+		AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
 
 		DB_.DeleteRecord("id", UUID);
-
-		if (rolesDeleted) {
-			AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
-		}
 
 		UpdateKafkaProvisioningObject(ProvisioningOperation::removal, Existing);
 

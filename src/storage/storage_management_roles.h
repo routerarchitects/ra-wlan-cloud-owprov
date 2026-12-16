@@ -25,6 +25,11 @@ namespace OpenWifi {
 
 		bool Create();
 		bool HasPolicy(const std::string &PolicyId, bool &InUse);
+		bool GetRolesByUser(const std::string &UserId, std::vector<ProvObjects::ManagementRole> &Roles, ORM::ReadErrors Errors = ORM::ReadErrors::Propagate);
+		bool DeleteByFieldReturningUsers(OpenWifi::DbTransaction *tx,
+										 const std::string &FieldName,
+										 const std::string &FieldValue,
+										 std::vector<std::string> &AffectedUsers);
 
 	  private:
 		bool Upgrade(uint32_t from, uint32_t &to) override;

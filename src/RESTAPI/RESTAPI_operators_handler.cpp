@@ -117,34 +117,19 @@ namespace OpenWifi {
 			}
 		}
 
-		std::vector<std::string> AffectedUsers;
 		try {
 			auto tx = StorageService()->BeginTransaction();
 
 			if (HaveLinkedEntity) {
-				// 1. Delete all management roles assigned to this companion entity in one atomic statement (no record cap)
-				std::string WhereRoles = "entity='" + ORM::Escape(LinkedEntity.info.id) + "'";
-				constexpr uint64_t PageSize = 500;
-				uint64_t Offset = 0;
-				while (true) {
-					ManagementRoleDB::RecordVec LinkedRoles;
-					if (!StorageService()->RolesDB().GetRecords(tx, Offset, PageSize, LinkedRoles, WhereRoles, " ORDER BY id ASC ") ||
-						LinkedRoles.empty()) {
-						break;
-					}
-					for (const auto &r : LinkedRoles) {
-						AffectedUsers.insert(AffectedUsers.end(), r.users.begin(), r.users.end());
-					}
-					if (LinkedRoles.size() < PageSize) {
-						break;
-					}
-					Offset += PageSize;
-				}
-				if (!StorageService()->RolesDB().DeleteRecordsUnsafe(tx, WhereRoles, [AffectedUsers]() {
-						AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
-					})) {
+				// 1. Delete all management roles assigned to this companion entity atomically and capture affected users
+				std::vector<std::string> AffectedUsers;
+				if (!StorageService()->RolesDB().DeleteByFieldReturningUsers(
+						&tx, "entity", LinkedEntity.info.id, AffectedUsers)) {
 					return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 				}
+				tx.AfterCommit([AffectedUsers]() {
+					AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
+				});
 
 				// 2. Clean up policy in-use tracking for the companion entity
 				MoveUsage(StorageService()->PolicyDB(), StorageService()->EntityDB(),
