@@ -89,12 +89,9 @@ namespace OpenWifi {
 
 		auto CheckRolePolicy = [&](const ProvObjects::ManagementRole &role) -> bool {
 			ProvObjects::ManagementPolicy Policy;
-			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-				if (!ReadAuthorizationRecord(StorageService()->PolicyDB(), "id", role.managementPolicy, Policy)) {
-					Logger_.information(fmt::format("AUTH_DEBUG: Policy ID '{}' not found in DB", role.managementPolicy));
-					return false;
-				}
-				AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
+			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy, AuthorizationReadErrors_)) {
+				Logger_.information(fmt::format("AUTH_DEBUG: Policy ID '{}' not found in DB", role.managementPolicy));
+				return false;
 			}
 			bool res = PolicyAllows(Policy, Resource, Method);
 			Logger_.information(fmt::format("AUTH_DEBUG: PolicyAllows(policy='{}', resource='{}', method='{}') -> {}", Policy.info.id, Resource, Method, res));
@@ -224,12 +221,9 @@ namespace OpenWifi {
 
 		auto CheckRolePolicy = [&](const ProvObjects::ManagementRole &role) -> bool {
 			ProvObjects::ManagementPolicy Policy;
-			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-				if (!ReadAuthorizationRecord(StorageService()->PolicyDB(), "id", role.managementPolicy, Policy)) {
-					Logger_.information(fmt::format("AUTH_DEBUG: Policy ID '{}' not found in DB", role.managementPolicy));
-					return false;
-				}
-				AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
+			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy, AuthorizationReadErrors_)) {
+				Logger_.information(fmt::format("AUTH_DEBUG: Policy ID '{}' not found in DB", role.managementPolicy));
+				return false;
 			}
 			bool res = PolicyAllows(Policy, Resource, Method);
 			Logger_.information(fmt::format("AUTH_DEBUG: PolicyAllows(policy='{}', resource='{}', method='{}') -> {}", Policy.info.id, Resource, Method, res));
@@ -942,51 +936,6 @@ namespace OpenWifi {
 		return true;
 	}
 
-	bool AuthCache::GetUserRoles(const std::string &userId,
-								 std::vector<ProvObjects::ManagementRole> &roles) {
-		std::shared_lock<std::shared_mutex> lock(Mutex_);
-		auto it = Cache_.find(userId);
-		if (it != Cache_.end() && !it->second.roles.empty()) {
-			roles = it->second.roles;
-			return true;
-		}
-		return false;
-	}
-
-	void AuthCache::SetUserRoles(const std::string &userId,
-								 const std::vector<ProvObjects::ManagementRole> &roles) {
-		std::unique_lock<std::shared_mutex> lock(Mutex_);
-		Cache_[userId].roles = roles;
-		Cache_[userId].lastFetched = Utils::Now();
-	}
-
-	bool AuthCache::GetPolicy(const std::string &policyId, ProvObjects::ManagementPolicy &policy) {
-		std::shared_lock<std::shared_mutex> lock(Mutex_);
-		auto it = Policies_.find(policyId);
-		if (it != Policies_.end()) {
-			policy = it->second;
-			return true;
-		}
-		return false;
-	}
-
-	void AuthCache::SetPolicy(const std::string &policyId,
-							  const ProvObjects::ManagementPolicy &policy) {
-		std::unique_lock<std::shared_mutex> lock(Mutex_);
-		Policies_[policyId] = policy;
-	}
-
-	void AuthCache::InvalidateUser(const std::string &userId) {
-		std::unique_lock<std::shared_mutex> lock(Mutex_);
-		Cache_.erase(userId);
-	}
-
-	void AuthCache::Clear() {
-		std::unique_lock<std::shared_mutex> lock(Mutex_);
-		Cache_.clear();
-		Policies_.clear();
-	}
-
 	bool RESTAPIHandler::FindAnyRole(const std::string &userId,
 									 ProvObjects::ManagementRole &AnyRole) {
 		std::vector<ProvObjects::ManagementRole> Roles;
@@ -1001,23 +950,7 @@ namespace OpenWifi {
 
 	bool RESTAPIHandler::FindAllUserRoles(const std::string &userId,
 										  std::vector<ProvObjects::ManagementRole> &Roles) {
-		if (!AuthCache::GetInstance()->GetUserRoles(userId, Roles)) {
-			const bool ReadRoles = StorageService()->RolesDB().Iterate([&](const ProvObjects::ManagementRole &role) {
-				for (const auto &user : role.users) {
-					if (user == userId) {
-						Roles.push_back(role);
-						break;
-					}
-				}
-				return true;
-			}, "", AuthorizationReadErrors_);
-			if (!ReadRoles && AuthorizationReadErrors_ == ORM::ReadErrors::Propagate)
-				throw ORM::ReadFailure();
-			if (!Roles.empty()) {
-				AuthCache::GetInstance()->SetUserRoles(userId, Roles);
-			}
-		}
-		return !Roles.empty();
+		return AuthCache::GetInstance()->GetUserRoles(userId, Roles, AuthorizationReadErrors_);
 	}
 
 	bool RESTAPIHandler::FindExistingRole(const std::string &userId, const std::string &entityId,
@@ -1161,7 +1094,7 @@ namespace OpenWifi {
 											   : "venue " + CreatedVenueId,
 						NewRole.managementPolicy));
 
-				AuthCache::GetInstance()->Clear();
+				AuthCache::GetInstance()->InvalidateUsers(NewRole.users);
 
 				if (!CreatedVenueId.empty()) {
 					AddMembership(StorageService()->VenueDB(), &ProvObjects::Venue::managementRoles,

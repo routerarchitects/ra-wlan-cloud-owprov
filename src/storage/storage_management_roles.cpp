@@ -7,6 +7,8 @@
 //
 
 #include "storage_management_roles.h"
+#include <unordered_set>
+#include <Poco/JSON/Parser.h>
 #include "RESTObjects/RESTAPI_SecurityObjects.h"
 #include "framework/OpenWifiTypes.h"
 #include "framework/RESTAPI_utils.h"
@@ -260,6 +262,69 @@ namespace OpenWifi {
 			to = 3;
 		}
 
+		// Step 3: Version 3 -> 4 (PostgreSQL GIN expression index on users::jsonb)
+		if (from < 4 && Type_ == OpenWifi::DBType::pgsql) {
+			auto GinIndexValid = [this](Poco::Data::Session &S, bool &exists) -> bool {
+				std::size_t cnt = 0, valid = 0;
+				S << "SELECT COUNT(*), COALESCE(SUM(CASE WHEN i.indisvalid AND am.amname='gin' "
+					 "AND i.indpred IS NULL AND i.indnkeyatts=1 AND i.indnatts=1 AND i.indkey[0]=0 "
+					 "AND opc.opcname='jsonb_path_ops' "
+					 "AND regexp_replace(lower(pg_get_expr(i.indexprs, i.indrelid)), '[()[:space:]]', '', 'g')='users::jsonb' "
+					 "THEN 1 ELSE 0 END), 0) "
+					 "FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_am am ON am.oid=c.relam "
+					 "JOIN pg_opclass opc ON opc.oid=i.indclass[0] "
+					 "JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace "
+					 "WHERE n.nspname=current_schema() AND lower(t.relname)='" + Poco::toLower(TableName_) +
+					 "' AND lower(c.relname)='roles_users_gin_idx';",
+					Poco::Data::Keywords::into(cnt), Poco::Data::Keywords::into(valid), Poco::Data::Keywords::now;
+				exists = (cnt > 0);
+				return valid > 0;
+			};
+			try {
+				Poco::Data::Session S = Pool_.get();
+				bool idxExists = false;
+				if (!GinIndexValid(S, idxExists)) {
+					if (idxExists) {
+						S << "DROP INDEX CONCURRENTLY IF EXISTS roles_users_gin_idx;", Poco::Data::Keywords::now;
+					}
+					std::vector<Poco::Tuple<std::string, std::string>> rows;
+					S << "SELECT id, COALESCE(users, '') FROM " + TableName_,
+						Poco::Data::Keywords::into(rows), Poco::Data::Keywords::now;
+					Poco::JSON::Parser parser;
+					for (const auto &row : rows) {
+						bool ok = false;
+						if (!row.get<1>().empty()) {
+							try {
+								auto arr = parser.parse(row.get<1>()).extract<Poco::JSON::Array::Ptr>();
+								ok = !arr.isNull();
+								for (size_t i = 0; ok && i < arr->size(); ++i) {
+									ok = arr->get(static_cast<unsigned int>(i)).isString();
+								}
+							} catch (...) {
+								ok = false;
+							}
+						}
+						if (!ok) {
+							Logger_.error("ManagementRoleDB::Upgrade: Role '" + row.get<0>() + "' has invalid users JSON");
+							return false;
+						}
+					}
+					S << "CREATE INDEX CONCURRENTLY IF NOT EXISTS roles_users_gin_idx ON " +
+						 TableName_ + " USING GIN ((users::jsonb) jsonb_path_ops);", Poco::Data::Keywords::now;
+					if (!GinIndexValid(S, idxExists)) {
+						Logger_.error("ManagementRoleDB::Upgrade: roles_users_gin_idx missing or invalid");
+						return false;
+					}
+				}
+			} catch (const Poco::Exception &E) {
+				Logger_.error("ManagementRoleDB::Upgrade: roles_users_gin_idx migration failed: " + E.displayText());
+				return false;
+			}
+			to = 4;
+		} else if (from < 4) {
+			to = 4;
+		}
+
 		return true;
 	}
 
@@ -280,6 +345,95 @@ namespace OpenWifi {
 			return true;
 		} catch (const Poco::Exception &E) {
 			Logger_.log(E);
+		}
+		return false;
+	}
+
+	bool ManagementRoleDB::DeleteByFieldReturningUsers(OpenWifi::DbTransaction *tx,
+													   const std::string &FieldName,
+													   const std::string &FieldValue,
+													   std::vector<std::string> &AffectedUsers) {
+		AffectedUsers.clear();
+		if (FieldName != "entity" && FieldName != "venue") {
+			Logger_.error("DeleteByFieldReturningUsers called with unsupported field: " + FieldName);
+			if (tx != nullptr) {
+				tx->MarkFailed();
+			}
+			return false;
+		}
+
+		auto runDelete = [&](Poco::Data::Session &sess) {
+			std::vector<std::string> rawUsersRows;
+			auto tVal{FieldValue};
+			if (Type_ == OpenWifi::DBType::pgsql) {
+				Poco::Data::Statement Stmt(sess);
+				std::string Sql = "DELETE FROM " + TableName_ + " WHERE " + FieldName + " = ? RETURNING COALESCE(users, '[]')";
+				Stmt << ConvertParams(Sql), Poco::Data::Keywords::into(rawUsersRows), Poco::Data::Keywords::use(tVal);
+				Stmt.execute();
+			} else {
+				// Non-PostgreSQL fallback retains SELECT+DELETE semantics within the session transaction.
+				Poco::Data::Statement SelectStmt(sess);
+				SelectStmt << ConvertParams("SELECT COALESCE(users, '[]') FROM " + TableName_ + " WHERE " + FieldName + " = ?"), Poco::Data::Keywords::into(rawUsersRows), Poco::Data::Keywords::use(tVal);
+				SelectStmt.execute();
+
+				Poco::Data::Statement DeleteStmt(sess);
+				DeleteStmt << ConvertParams("DELETE FROM " + TableName_ + " WHERE " + FieldName + " = ?"), Poco::Data::Keywords::use(tVal);
+				DeleteStmt.execute();
+			}
+
+			Poco::JSON::Parser parser;
+			std::unordered_set<std::string> seen;
+			for (const auto &raw : rawUsersRows) {
+				auto arr = parser.parse(raw).extract<Poco::JSON::Array::Ptr>();
+				if (arr.isNull()) {
+					throw Poco::RuntimeException("Invalid users JSON array during role deletion");
+				}
+				for (size_t i = 0; i < arr->size(); ++i) {
+					const auto &elem = arr->get(static_cast<unsigned int>(i));
+					if (elem.isEmpty() || !elem.isString()) {
+						throw Poco::RuntimeException("Non-string user ID in roles.users during role deletion");
+					}
+					const auto u = elem.convert<std::string>();
+					if (!u.empty() && seen.insert(u).second) {
+						AffectedUsers.push_back(u);
+					}
+				}
+			}
+		};
+
+		try {
+			if (tx != nullptr) {
+				runDelete(tx->Session());
+				return true;
+			}
+			Poco::Data::Session sess = Pool_.get();
+			sess.begin();
+			try {
+				runDelete(sess);
+				sess.commit();
+				return true;
+			} catch (...) {
+				try {
+					sess.rollback();
+				} catch (...) {
+				}
+				throw;
+			}
+		} catch (const Poco::Exception &E) {
+			Logger_.log(E);
+			if (tx != nullptr) {
+				tx->MarkFailed(E);
+			}
+		} catch (const std::exception &E) {
+			Logger_.error("DeleteByFieldReturningUsers failed: " + std::string(E.what()));
+			if (tx != nullptr) {
+				tx->MarkFailed("", E.what());
+			}
+		} catch (...) {
+			Logger_.error("DeleteByFieldReturningUsers failed: unknown exception");
+			if (tx != nullptr) {
+				tx->MarkFailed();
+			}
 		}
 		return false;
 	}
@@ -320,3 +474,44 @@ void ORM::DB<OpenWifi::ManagementRoleDBRecordType, OpenWifi::ProvObjects::Manage
 	Out.set<10>(In.entity);
 	Out.set<11>(In.venue);
 }
+
+namespace OpenWifi {
+	bool ManagementRoleDB::GetRolesByUser(const std::string &UserId, std::vector<ProvObjects::ManagementRole> &Roles, ORM::ReadErrors Errors) {
+		Roles.clear();
+		if (UserId.empty()) {
+			return true;
+		}
+		if (Type_ == OpenWifi::DBType::pgsql) {
+			try {
+				Poco::Data::Session Session = Pool_.get();
+				Poco::Data::Statement Select(Session);
+				RecordList RL;
+				auto tUserId{UserId};
+				std::string St = "SELECT " + SelectFields() + " FROM " + TableName_ + " WHERE users::jsonb @> jsonb_build_array(CAST(? AS text))";
+				Select << ConvertParams(St), Poco::Data::Keywords::into(RL),
+					Poco::Data::Keywords::use(tUserId);
+				Select.execute();
+				for (const auto &rt : RL) {
+					ProvObjects::ManagementRole role;
+					Convert(rt, role);
+					Roles.emplace_back(std::move(role));
+				}
+				return true;
+			} catch (const Poco::Exception &E) {
+				Logger_.log(E);
+				return Errors == ORM::ReadErrors::Suppress;
+			}
+		}
+		return Iterate(
+			[&](const ProvObjects::ManagementRole &role) {
+				for (const auto &u : role.users) {
+					if (u == UserId) {
+						Roles.push_back(role);
+						break;
+					}
+				}
+				return true;
+			},
+			"", Errors);
+	}
+} // namespace OpenWifi

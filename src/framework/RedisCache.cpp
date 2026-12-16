@@ -967,6 +967,60 @@ bool RedisCache::Invalidate(const std::string &Key, const std::string &Committed
 #endif
 }
 
+std::optional<std::string> RedisCache::GetRaw(const std::string &Key) {
+    if (Key.empty()) return std::nullopt;
+    std::optional<std::string> out;
+#ifdef USE_POCO_REDIS
+    Impl_->Execute("GET_RAW", Key, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array Cmd;
+            Cmd << "GET" << Key;
+            auto reply = client.execute<Poco::Redis::BulkString>(Cmd);
+            if (!reply.isNull()) out = reply.value();
+        });
+#endif
+    return out;
+}
+
+bool RedisCache::SetRawWithTtl(const std::string &Key, const std::string &Value, int TtlSec) {
+    if (Key.empty() || TtlSec <= 0) return false;
+#ifdef USE_POCO_REDIS
+    bool ok = false;
+    Impl_->Execute("SET_RAW_TTL", Key, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array Cmd;
+            Cmd << "SET" << Key << Value << "EX" << std::to_string(TtlSec);
+            ok = (client.execute<std::string>(Cmd) == "OK");
+        });
+    return ok;
+#else
+    (void)Value; (void)TtlSec;
+    return false;
+#endif
+}
+
+bool RedisCache::DeleteRaw(const std::string &Key) {
+    if (Key.empty()) return false;
+#ifdef USE_POCO_REDIS
+    bool ok = false;
+    Impl_->Execute("DEL_RAW", Key, NextReconnectTimeMs_, RedisHealthy_, *this,
+        [&](Poco::Redis::Client &client) {
+            Poco::Redis::Array Cmd;
+            Cmd << "DEL" << Key;
+            (void)client.execute<Poco::Int64>(Cmd);
+            ok = true;
+        });
+    if (!ok) {
+        ++InvalidationFailures_;
+        ++owprov_redis_invalidation_failures_total;
+        poco_error(Log_, fmt::format("RedisCache::DeleteRaw failed for key '{}'", Key));
+    }
+    return ok;
+#else
+    return false;
+#endif
+}
+
 // Returns true if Redis connection is healthy and not in reconnect backoff.
 bool RedisCache::IsRedisHealthy() const noexcept {
     return RedisHealthy_.load(std::memory_order_relaxed);

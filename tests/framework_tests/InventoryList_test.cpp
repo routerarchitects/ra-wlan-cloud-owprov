@@ -515,7 +515,6 @@ namespace {
 
 	void TestScopedNonRootDeltaAndAfter() {
 		ClearInventoryTable();
-		AuthCache::GetInstance()->Clear();
 
 		auto &invDb = StorageService()->InventoryDB();
 		auto &entDb = StorageService()->EntityDB();
@@ -597,7 +596,6 @@ namespace {
 		// any visible entities or venues.
 		role.entity.clear();
 		Check(roleDb.UpdateRecord("id", roleId, role), "Create a global read role");
-		AuthCache::GetInstance()->Clear();
 		for (const std::string query : {"countOnly=true", "countOnly=true&serialOnly=true"}) {
 			auto empty = InvokeInventoryGet("/api/v1/inventory?" + query, false, "scoped-token");
 			Check(empty.status == Poco::Net::HTTPResponse::HTTP_OK &&
@@ -611,7 +609,6 @@ namespace {
 
 		auto session = StorageService()->Pool().get();
 		for (const std::string table : {"roles", "policies"}) {
-			AuthCache::GetInstance()->Clear();
 			session << "ALTER TABLE " + table + " RENAME TO failed_lookup", Poco::Data::Keywords::now;
 			auto failed = InvokeInventoryGet("/api/v1/inventory?countOnly=true", false, "scoped-token");
 			session << "ALTER TABLE failed_lookup RENAME TO " + table, Poco::Data::Keywords::now;

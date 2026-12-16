@@ -16,10 +16,7 @@ namespace OpenWifi {
 				if (role.managementPolicy.empty()) return false;
 				ProvObjects::ManagementPolicy Policy;
 				if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-					if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
 						return false;
-					}
-					AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
 				}
 				return PolicyAllows(Policy, "operator", Poco::Net::HTTPRequest::HTTP_GET);
 			};

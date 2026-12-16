@@ -127,6 +127,14 @@ class RedisCache {
     /// Thread-safe; safe to call from multiple OWPROV instances sharing the same Redis.
     bool Invalidate(const std::string &Key, const std::string &CommittedVersion);
 
+    /// Direct raw string read/write/delete for non-versioned shared Redis entries.
+    [[nodiscard]] std::optional<std::string> GetRaw(const std::string &Key);
+    bool SetRawWithTtl(const std::string &Key, const std::string &Value, int TtlSec);
+    bool DeleteRaw(const std::string &Key);
+
+    /// Configured normal cache TTL in seconds (10-60s).
+    [[nodiscard]] int CacheTtlSec() const noexcept { return Config_.cacheTtlSec; }
+
     /// Returns the total number of Invalidate() calls that failed to contact Redis since startup.
     /// Exposes the owprov_redis_invalidation_failures_total metric.
     [[nodiscard]] uint64_t InvalidationFailures() const noexcept {

@@ -173,11 +173,8 @@ namespace OpenWifi {
 		std::set<std::string> DeniedVenues;
 		auto RoleAllowsDeviceRead = [&](const ProvObjects::ManagementRole &role) {
 			ProvObjects::ManagementPolicy Policy;
-			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-				if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy, ReadErrors)) {
-					return false;
-				}
-				AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
+			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy, ReadErrors)) {
+				return false;
 			}
 			return PolicyAllows(Policy, "inventory", Poco::Net::HTTPRequest::HTTP_GET);
 		};

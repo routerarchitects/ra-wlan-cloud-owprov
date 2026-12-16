@@ -58,12 +58,13 @@ namespace OpenWifi {
 		try {
 			auto tx = StorageService()->BeginTransaction();
 
-			std::string WhereRoles = "entity='" + ORM::Escape(UUID) + "'";
-			if (!StorageService()->RolesDB().DeleteRecordsUnsafe(tx, WhereRoles, []() {
-				AuthCache::GetInstance()->Clear();
-			})) {
+			std::vector<std::string> AffectedUsers;
+			if (!StorageService()->RolesDB().DeleteByFieldReturningUsers(&tx, "entity", UUID, AffectedUsers)) {
 				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 			}
+			tx.AfterCommit([AffectedUsers]() {
+				AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
+			});
 
 			MoveUsage(StorageService()->PolicyDB(), DB_, Existing.managementPolicy, "",
 					  Existing.info.id);
@@ -83,8 +84,6 @@ namespace OpenWifi {
 			Logger_.log(E);
 			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		}
-
-		AuthCache::GetInstance()->Clear();
 		return OK();
 	}
 

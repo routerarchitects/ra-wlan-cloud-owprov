@@ -76,7 +76,7 @@ namespace OpenWifi {
 			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		}
 
-		AuthCache::GetInstance()->Clear();
+		AuthCache::GetInstance()->InvalidatePolicy(UUID);
 		return OK();
 	}
 
@@ -120,7 +120,7 @@ namespace OpenWifi {
 
 		NewObject.inUse.clear();
 		if (DB_.CreateRecord(NewObject)) {
-			AuthCache::GetInstance()->Clear();
+			AuthCache::GetInstance()->InvalidatePolicy(NewObject.info.id);
 			PolicyDB::RecordName AddedObject;
 			DB_.GetRecord("id", NewObject.info.id, AddedObject);
 			Poco::JSON::Object Answer;
@@ -180,7 +180,7 @@ namespace OpenWifi {
 		}
 
 		if (DB_.UpdateRecord("id", Existing.info.id, Existing)) {
-			AuthCache::GetInstance()->Clear();
+			AuthCache::GetInstance()->InvalidatePolicy(Existing.info.id);
 			ProvObjects::ManagementPolicy P;
 			DB_.GetRecord("id", Existing.info.id, P);
 			Poco::JSON::Object Answer;

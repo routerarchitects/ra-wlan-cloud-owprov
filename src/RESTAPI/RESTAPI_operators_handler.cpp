@@ -33,10 +33,7 @@ namespace OpenWifi {
 				if (role.managementPolicy.empty()) return false;
 				ProvObjects::ManagementPolicy Policy;
 				if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy)) {
-					if (!StorageService()->PolicyDB().GetRecord("id", role.managementPolicy, Policy)) {
 						return false;
-					}
-					AuthCache::GetInstance()->SetPolicy(role.managementPolicy, Policy);
 				}
 				return PolicyAllows(Policy, "operator", Poco::Net::HTTPRequest::HTTP_GET);
 			};
@@ -124,13 +121,15 @@ namespace OpenWifi {
 			auto tx = StorageService()->BeginTransaction();
 
 			if (HaveLinkedEntity) {
-				// 1. Delete all management roles assigned to this companion entity in one atomic statement (no record cap)
-				std::string WhereRoles = "entity='" + ORM::Escape(LinkedEntity.info.id) + "'";
-				if (!StorageService()->RolesDB().DeleteRecordsUnsafe(tx, WhereRoles, []() {
-					AuthCache::GetInstance()->Clear();
-				})) {
+				// 1. Delete all management roles assigned to this companion entity atomically and capture affected users
+				std::vector<std::string> AffectedUsers;
+				if (!StorageService()->RolesDB().DeleteByFieldReturningUsers(
+						&tx, "entity", LinkedEntity.info.id, AffectedUsers)) {
 					return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 				}
+				tx.AfterCommit([AffectedUsers]() {
+					AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
+				});
 
 				// 2. Clean up policy in-use tracking for the companion entity
 				MoveUsage(StorageService()->PolicyDB(), StorageService()->EntityDB(),
@@ -164,8 +163,6 @@ namespace OpenWifi {
 			Logger_.log(E);
 			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 		}
-
-		AuthCache::GetInstance()->Clear();
 		return OK();
 	}
 

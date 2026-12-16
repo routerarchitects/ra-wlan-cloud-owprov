@@ -303,10 +303,7 @@ namespace OpenWifi {
 									   const std::string &Resource) {
 		ProvObjects::ManagementPolicy Policy;
 		if (!AuthCache::GetInstance()->GetPolicy(Role.managementPolicy, Policy)) {
-			if (!StorageService()->PolicyDB().GetRecord("id", Role.managementPolicy, Policy)) {
 				return false;
-			}
-			AuthCache::GetInstance()->SetPolicy(Role.managementPolicy, Policy);
 		}
 		return R.PolicyAllows(Policy, Resource, Poco::Net::HTTPRequest::HTTP_GET);
 	}

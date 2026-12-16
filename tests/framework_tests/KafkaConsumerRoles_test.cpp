@@ -1275,6 +1275,7 @@ static void test_partition_rebalance_during_in_flight_processing() {
 		"Unfinished processing by Consumer-A must not be acknowledged (broker offset must be RD_KAFKA_OFFSET_INVALID)");
 
 	// 7. Release Consumer-A from its blocked callback.
+	std::cout << "  Rebalance: replay received by B; releasing A and waiting for its worker" << std::endl;
 	releaseConsumerA.set_value();
 
 	// 8. Wait, with a bounded timeout, for Consumer-A's worker to finish naturally, without calling Stop() first.
@@ -1313,19 +1314,24 @@ static void test_partition_rebalance_during_in_flight_processing() {
 
 	// 9. Assert the broker offset remains uncommitted (RD_KAFKA_OFFSET_INVALID).
 	// This proves Consumer-A completed its commit decision and avoided committing due to partition revocation.
+	std::cout << "  Rebalance: A reported failure; querying the broker offset" << std::endl;
 	int64_t offsetAfterAFinished = queryCommittedOffsetIndependently(rebalanceTopic, 0);
 	TEST_ASSERT(offsetAfterAFinished == RD_KAFKA_OFFSET_INVALID,
 		"Broker offset must remain RD_KAFKA_OFFSET_INVALID after Consumer-A terminates naturally without committing");
 
 	// 10. Call Stop() only afterward to unregister and cleanly join the worker.
+	std::cout << "  Rebalance: unregistering A's watcher" << std::endl;
 	KafkaManager()->UnregisterTopicWatcher(rebalanceTopic, wIdA, KafkaConsumerType::Group);
+	std::cout << "  Rebalance: stopping A and joining its worker" << std::endl;
 	consumerA.Stop();
 	TEST_ASSERT(consumerA.StatusString() == "FAILED", "Stop() must preserve the ownership-loss failure state");
 	TEST_ASSERT(consumerA.FailureReason() == failureReason, "Stop() must preserve the ownership-loss failure reason");
 
 	// 11. Allow Consumer-B to commit the replayed message and verify its offset.
+	std::cout << "  Rebalance: B committing replayed offset " << msgB.get_offset() << std::endl;
 	rawConsumerB.commit(msgB);
 
+	std::cout << "  Rebalance: verifying B's committed offset" << std::endl;
 	int64_t offsetAfterBCommit = RD_KAFKA_OFFSET_INVALID;
 	auto commitWait = std::chrono::steady_clock::now();
 	while (std::chrono::steady_clock::now() - commitWait < std::chrono::seconds(5)) {
@@ -1336,7 +1342,9 @@ static void test_partition_rebalance_during_in_flight_processing() {
 	TEST_ASSERT(offsetAfterBCommit == msgB.get_offset() + 1,
 		"Committed offset must advance to message offset + 1 after Consumer-B commits");
 
+	std::cout << "  Rebalance: unsubscribing B" << std::endl;
 	rawConsumerB.unsubscribe();
+	std::cout << "  Rebalance: stopping producer" << std::endl;
 	producer.Stop();
 
 	g_MockMaxPollIntervalMs.clear();
