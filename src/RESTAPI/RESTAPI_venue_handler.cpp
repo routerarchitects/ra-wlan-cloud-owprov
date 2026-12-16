@@ -167,6 +167,12 @@ namespace OpenWifi {
 			return BadRequest(RESTAPI::Errors::VenueDeleteRequiresSubscriberApi);
 		}
 
+		// Delete matching roles before mutating parent/policy/entity references so a role-deletion failure returns 500 cleanly.
+		std::vector<std::string> AffectedUsers;
+		if (!StorageService()->RolesDB().DeleteByFieldReturningUsers(nullptr, "venue", UUID, AffectedUsers)) {
+			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+		}
+
 		if (!Existing.contacts.empty()) {
 			for (const auto &contact_uuid : Existing.contacts)
 				StorageService()->ContactDB().DeleteInUse(
@@ -188,14 +194,8 @@ namespace OpenWifi {
 		if (!Existing.entity.empty())
 			StorageService()->EntityDB().DeleteVenue("id", Existing.entity, UUID);
 
-		std::vector<std::string> AffectedUsers;
-		if (!StorageService()->RolesDB().DeleteByFieldReturningUsers(
-				nullptr, "venue", UUID, AffectedUsers)) {
-			return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
-		}
-		AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
-
 		DB_.DeleteRecord("id", UUID);
+		AuthCache::GetInstance()->InvalidateUsers(AffectedUsers);
 
 		UpdateKafkaProvisioningObject(ProvisioningOperation::removal, Existing);
 

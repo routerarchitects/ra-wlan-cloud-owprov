@@ -291,22 +291,29 @@ expect 0 "$(redis EXISTS auth-cache:rbac-user:conc-u-0 auth-cache:rbac-user:conc
 mutate DELETE v1/venue/v_bulk '' 200
 expect 0 "$(redis EXISTS auth-cache:rbac-user:bulk-v-user)"
 expect 1 "$(redis EXISTS "$other_user")"
-# Non-array JSON scalar in roles.users rolls back entity/venue delete and preserves Redis
+# Non-array JSON scalar in roles.users rolls back entity/venue delete and preserves parent refs and Redis
 sql "INSERT INTO entities (id,name,parent) VALUES ('bad_json_ent','BadJson','0000-0000-0000');
-     INSERT INTO venues (id,name,entity) VALUES ('v_bad','VBad','entity');
      INSERT INTO roles (id,name,users,entity,venue,managementPolicy)
-     VALUES ('bad-user-role','BUR','\"bad-user\"','bad_json_ent','','allow'),
-            ('v-bad-role','VBR','\"bad-user\"','entity','v_bad','allow');"
+     VALUES ('bad-user-role','BUR','\"bad-user\"','bad_json_ent','','allow');"
 redis SET auth-cache:rbac-user:bad-user '{}' >/dev/null
 mutate DELETE v1/entity/bad_json_ent '' 500
 expect 1 "$(sql "SELECT COUNT(*) FROM roles WHERE id='bad-user-role'")"
 expect 1 "$(sql "SELECT COUNT(*) FROM entities WHERE id='bad_json_ent'")"
 expect 1 "$(redis EXISTS auth-cache:rbac-user:bad-user)"
+sql "UPDATE entities SET venues='[\"a\",\"b\",\"v_bad\"]' WHERE id='entity';
+     INSERT INTO venues (id,name,entity,parent,managementPolicy) VALUES ('v_bad','VBad','entity','a','allow');
+     UPDATE venues SET children='[\"v_bad\"]' WHERE id='a';
+     UPDATE policies SET inUse='[\"ven:v_bad\"]' WHERE id='allow';
+     INSERT INTO roles (id,name,users,entity,venue,managementPolicy)
+     VALUES ('v-bad-role','VBR','\"bad-user\"','entity','v_bad','allow');"
 mutate DELETE v1/venue/v_bad '' 500
 expect 1 "$(sql "SELECT COUNT(*) FROM roles WHERE id='v-bad-role'")"
 expect 1 "$(sql "SELECT COUNT(*) FROM venues WHERE id='v_bad'")"
+expect '["a","b","v_bad"]' "$(sql "SELECT venues FROM entities WHERE id='entity'")"
+expect '["v_bad"]' "$(sql "SELECT children FROM venues WHERE id='a'")"
+expect '["ven:v_bad"]' "$(sql "SELECT inUse FROM policies WHERE id='allow'")"
 expect 1 "$(redis EXISTS auth-cache:rbac-user:bad-user)"
-sql "DELETE FROM roles WHERE id IN ('bad-user-role','v-bad-role'); DELETE FROM venues WHERE id='v_bad'; DELETE FROM entities WHERE id='bad_json_ent';"
+sql "DELETE FROM roles WHERE id IN ('bad-user-role','v-bad-role'); UPDATE entities SET venues='[\"a\",\"b\"]' WHERE id='entity'; UPDATE venues SET children='[]' WHERE id='a'; UPDATE policies SET inUse='[]' WHERE id='allow'; DELETE FROM venues WHERE id='v_bad'; DELETE FROM entities WHERE id='bad_json_ent';"
 docker stop "$redis_id" >/dev/null
 mutate DELETE v1/venue/v_offline '' 200
 expect 0 "$(sql "SELECT COUNT(*) FROM roles WHERE venue='v_offline'")"
