@@ -33,6 +33,7 @@
 #include "framework/RESTAPI_RateLimiter.h"
 #include "framework/RESTAPI_utils.h"
 #include "framework/ow_constants.h"
+#include "storage/storage_inventory.h"
 #include "framework/utils.h"
 
 #if defined(TIP_SECURITY_SERVICE)
@@ -575,7 +576,7 @@ namespace OpenWifi {
 			Response->send();
 		}
 
-		inline bool ContinueProcessing() {
+		virtual bool ContinueProcessing() {
 			if (Request->getMethod() == Poco::Net::HTTPRequest::HTTP_OPTIONS) {
 				ProcessOptions();
 				return false;
@@ -774,10 +775,10 @@ namespace OpenWifi {
 								  std::string *ErrorReason = nullptr);
 		bool IsScopeAuthorized(const std::string &TargetEntity, const std::string &TargetVenue,
 							   const std::string &Resource, const std::string &Method,
-							   std::string *Reason = nullptr);
+							   std::string *Reason = nullptr, bool AllowCompatibilityAliases = true);
 		bool HasScopeConstraint(const std::string &Resource, const std::string &Method);
 		bool PolicyAllows(const ProvObjects::ManagementPolicy &Policy, const std::string &Resource,
-						  const std::string &Method);
+						  const std::string &Method, bool AllowCompatibilityAliases = true);
 		bool FindExistingRole(const std::string &userId, const std::string &entityId,
 							  const std::string &venueId,
 							  ProvObjects::ManagementRole &ExistingRole);
@@ -805,6 +806,8 @@ namespace OpenWifi {
 		ProvObjects::SubscriberDevice MemoizedSubscriberDevice_;
 		bool MemoizedDeviceLoaded_ = false;
 		bool InternalServiceAuthenticated_ = false;
+
+		InventoryReadScope ResolveInventoryReadScope(ORM::ReadErrors ReadErrors = ORM::ReadErrors::Propagate);
 
 		BindingMap Bindings_;
 		Poco::URI::QueryParameters Parameters_;

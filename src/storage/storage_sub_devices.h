@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <vector>
+
 #include "RESTObjects/RESTAPI_ProvObjects.h"
 #include "framework/orm.h"
 
@@ -32,6 +35,10 @@ namespace OpenWifi {
 		SubscriberDeviceDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L);
 		virtual ~SubscriberDeviceDB(){};
 		bool Upgrade(uint32_t from, uint32_t &to) override;
+		bool SearchSerialNumbers(const std::string &OperatorId, const std::string &SearchTerm,
+								 bool IsSuffix, std::vector<std::string> &SerialNumbers,
+								 std::size_t Limit = 50,
+								 ORM::ReadErrors Errors = ORM::ReadErrors::Propagate);
 
 	  private:
 	};

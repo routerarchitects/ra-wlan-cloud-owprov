@@ -19,7 +19,6 @@
 #include "DeviceTypeCache.h"
 #include "Kafka_ProvUpdater.h"
 #include "RESTAPI/RESTAPI_db_helpers.h"
-#include "SerialNumberCache.h"
 #include "StorageService.h"
 #include "Tasks/VenueConfigUpdater.h"
 #include "framework/utils.h"
@@ -180,7 +179,6 @@ namespace OpenWifi {
 				return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
 			}
 			tx.AfterCommit([deleted, entityId = *entityId]() {
-				SerialNumberCache()->DeleteSerialNumber(deleted.serialNumber);
 				PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, deleted, entityId);
 			});
 			if (!tx.Commit()) {
@@ -360,7 +358,6 @@ namespace OpenWifi {
 		}
 
 		SDK::GW::Device::SetOwnerShip(this, SerialNumber, saved.entity, saved.venue, saved.subscriber);
-		SerialNumberCache()->AddSerialNumber(SerialNumber, saved.deviceType);
 		Poco::JSON::Object Answer;
 		saved.to_json(Answer);
 		return ReturnObject(Answer);
