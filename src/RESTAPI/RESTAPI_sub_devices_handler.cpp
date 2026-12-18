@@ -13,7 +13,6 @@
 #include "Poco/Net/HTTPServerResponse.h"
 #include "Poco/String.h"
 #include "RESTAPI/RESTAPI_db_helpers.h"
-#include "SerialNumberCache.h"
 #include "framework/RESTAPI_utils.h"
 #include "framework/utils.h"
 #include "sdks/SDK_analytics.h"
@@ -632,7 +631,6 @@ namespace OpenWifi {
 			}
 		}
 		tx.AfterCommit([saved, creating, entityId, previousVenue = before.venue]() {
-			SerialNumberCache()->AddSerialNumber(saved.serialNumber, saved.deviceType);
 			if (entityId) {
 				const auto event = creating ? DeviceLifecycleEvent::device_added
 											: DeviceLifecycleEvent::device_venue_updated;
@@ -871,7 +869,6 @@ namespace OpenWifi {
 			}
 			if (hasInventory) {
 				tx.AfterCommit([inventory, entityId = *entityId]() {
-					SerialNumberCache()->DeleteSerialNumber(inventory.serialNumber);
 					PublishDeviceLifecycleEvent(DeviceLifecycleEvent::device_deleted, inventory, entityId);
 				});
 			}

@@ -34,7 +34,6 @@
 #undef private
 #include "framework/KafkaTopics.h"
 #include "framework/utils.h"
-#include "SerialNumberCache.h"
 
 #define TEST_ASSERT(cond, msg)                                                                   \
 	do {                                                                                         \
@@ -706,78 +705,6 @@ static void test_malformed_serial_numbers_validation_and_startup_safety() {
 	TEST_ASSERT(!validateSerial("24:f5:a2:01:23:45"), "Serial with colons must be rejected");
 	TEST_ASSERT(!validateSerial("12345g012345"), "Non-hex character 'g' must be rejected");
 	TEST_ASSERT(!validateSerial("123 56012345"), "Serial with space must be rejected");
-
-	// 2. Direct testing of production OpenWifi::SerialNumberCache singleton
-	auto cache = OpenWifi::SerialNumberCache();
-
-	// Insert supported boundary serial lengths into cache
-	std::vector<std::string> testSerials = {
-		"a",
-		"24f5a2012345",
-		"0123456789abcdef",
-		"00000000000000001",
-		"0123456789abcdef0123456789abc",
-		"0123456789abcdef0123456789abcd"
-	};
-	for (const auto &sn : testSerials) {
-		cache->AddSerialNumber(sn, "AP");
-	}
-
-	// Verify all exist in production cache
-	TEST_ASSERT(cache->NumberExists("a"), "Cache must find 1-char serial");
-	TEST_ASSERT(cache->NumberExists("24f5a2012345"), "Cache must find 12-char serial");
-	TEST_ASSERT(cache->NumberExists("0123456789abcdef"), "Cache must find 16-char serial");
-	TEST_ASSERT(cache->NumberExists("00000000000000001"), "Cache must find 17-char serial without overflow");
-	TEST_ASSERT(cache->NumberExists("0123456789abcdef0123456789abc"), "Cache must find 29-char serial");
-	TEST_ASSERT(cache->NumberExists("0123456789abcdef0123456789abcd"), "Cache must find 30-char serial");
-
-	// Uppercase lookup matches lowercase in cache
-	TEST_ASSERT(cache->NumberExists("A"), "Cache must find uppercase 1-char serial");
-	TEST_ASSERT(cache->NumberExists("24F5A2012345"), "Cache must find uppercase 12-char serial");
-	TEST_ASSERT(cache->NumberExists("00000000000000001"), "Cache must find 17-char serial");
-
-	// Uppercase insertion stored as lowercase in cache
-	cache->AddSerialNumber("AABBCCDDEEFF", "AP");
-	auto copy = cache->GetCacheCopy();
-	TEST_ASSERT(std::find(copy.begin(), copy.end(), "aabbccddeeff") != copy.end(),
-		"Uppercase serial must be stored in lowercase in cache");
-	TEST_ASSERT(std::find(copy.begin(), copy.end(), "AABBCCDDEEFF") == copy.end(),
-		"Uppercase serial must NOT be stored in uppercase in cache");
-	cache->DeleteSerialNumber("AABBCCDDEEFF");
-	TEST_ASSERT(!cache->NumberExists("aabbccddeeff"),
-		"Deleting via uppercase must remove the lowercase entry");
-
-	// Distinct leading-zero identities in production cache
-	cache->AddSerialNumber("0123456789ab", "AP");
-	cache->AddSerialNumber("123456789ab", "AP");
-	TEST_ASSERT(cache->NumberExists("0123456789ab"), "Cache must contain leading-zero serial");
-	TEST_ASSERT(cache->NumberExists("123456789ab"), "Cache must contain without-leading-zero serial");
-	cache->DeleteSerialNumber("123456789ab");
-	TEST_ASSERT(!cache->NumberExists("123456789ab"), "Deleted serial without leading zero must no longer exist");
-	TEST_ASSERT(cache->NumberExists("0123456789ab"), "Serial with leading zero must retain separate identity and remain in cache");
-
-	// Prefix search in production cache
-	std::vector<std::string> prefixMatches;
-	cache->FindNumbers("0123456789abcdef0123456789", 10, prefixMatches);
-	TEST_ASSERT(prefixMatches.size() == 2, "Prefix match must return 29- and 30-char serials");
-
-	// Wildcard suffix search (*suffix) in production cache
-	std::vector<std::string> suffixMatches;
-	cache->FindNumbers("*abcd", 10, suffixMatches);
-	TEST_ASSERT(!suffixMatches.empty() && suffixMatches[0] == "0123456789abcdef0123456789abcd",
-		"Wildcard suffix search must find 30-char serial");
-
-	// Wildcard suffix search with '*' + full 30-char serial (31 chars total)
-	std::vector<std::string> fullSuffixMatches;
-	cache->FindNumbers("*0123456789abcdef0123456789abcd", 10, fullSuffixMatches);
-	TEST_ASSERT(!fullSuffixMatches.empty() && fullSuffixMatches[0] == "0123456789abcdef0123456789abcd",
-		"Wildcard suffix search with 30-char suffix (* + 30 chars = 31 chars) must succeed");
-
-	// Clean up production cache test entries
-	for (const auto &sn : testSerials) {
-		cache->DeleteSerialNumber(sn);
-	}
-	cache->DeleteSerialNumber("0123456789ab");
 
 	std::cout << "  PASS: test_malformed_serial_numbers_validation_and_startup_safety" << std::endl;
 }

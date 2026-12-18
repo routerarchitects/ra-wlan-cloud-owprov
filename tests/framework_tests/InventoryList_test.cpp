@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Infernet Systems Pvt Ltd
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -24,6 +25,7 @@
 #include "Poco/TemporaryFile.h"
 
 #include "RESTAPI/RESTAPI_inventory_list_handler.h"
+#include "RESTAPI/RESTAPI_serial_number_search_handler.h"
 #include "Signup.h"
 #include "StorageService.h"
 #include "framework/AuthClient.h"
@@ -645,6 +647,199 @@ namespace {
 				  Poco::Net::HTTPResponse::HTTP_OK, "Inventory must recover after the database recovers");
 	}
 
+	void TestSerialNumberSearch() {
+		ClearInventoryTable();
+		auto runSearch = [](const std::string &uri) {
+			MockHTTPServerResponse resp;
+			MockHTTPServerRequest req(resp);
+			req.setMethod(Poco::Net::HTTPRequest::HTTP_GET);
+			req.setURI(uri);
+			req.set("Authorization", "Bearer test-token");
+			RESTAPIHandler::BindingMap bindings;
+			RESTAPI_GenericServerAccounting server;
+			RESTAPI_serial_number_search_handler handler(bindings, Poco::Logger::root(), server, 1, false);
+			handler.handleRequest(req, resp);
+			std::vector<std::string> sns;
+			if (resp.getStatus() == Poco::Net::HTTPResponse::HTTP_OK && !resp.Body().empty()) {
+				Poco::JSON::Parser parser;
+				auto obj = parser.parse(resp.Body()).extract<Poco::JSON::Object::Ptr>();
+				if (auto arr = obj->getArray("serialNumbers")) {
+					for (std::size_t i = 0; i < arr->size(); ++i)
+						sns.push_back(arr->getElement<std::string>(i));
+				}
+			}
+			return std::make_pair(static_cast<int>(resp.getStatus()), sns);
+		};
+
+		ProvObjects::Entity entAllowed, entOther;
+		entAllowed.info.id = "sn-ent-allowed";
+		entAllowed.info.name = "SN Allowed";
+		entAllowed.venues = {"sn-ven-allowed", "sn-ven-denied"};
+		entOther.info.id = "sn-ent-other";
+		entOther.info.name = "SN Other";
+		Check(StorageService()->EntityDB().CreateRecord(entAllowed), "create sn-ent-allowed");
+		Check(StorageService()->EntityDB().CreateRecord(entOther), "create sn-ent-other");
+
+		ProvObjects::Venue venAllowed, venDenied;
+		venAllowed.info.id = "sn-ven-allowed";
+		venAllowed.info.name = "SN Allowed Ven";
+		venAllowed.entity = "sn-ent-allowed";
+		venDenied.info.id = "sn-ven-denied";
+		venDenied.info.name = "SN Denied Ven";
+		venDenied.entity = "sn-ent-allowed";
+		Check(StorageService()->VenueDB().CreateRecord(venAllowed), "create sn-ven-allowed");
+		Check(StorageService()->VenueDB().CreateRecord(venDenied), "create sn-ven-denied");
+
+		ProvObjects::Operator op1, op2;
+		op1.info.id = "sn-op-1";
+		op1.info.name = "SN Op 1";
+		op2.info.id = "sn-op-2";
+		op2.info.name = "SN Op 2";
+		Check(StorageService()->OperatorDB().CreateRecord(op1), "create sn-op-1");
+		Check(StorageService()->OperatorDB().CreateRecord(op2), "create sn-op-2");
+
+		auto addInv = [](const std::string &sn, const std::string &ent, const std::string &ven) {
+			ProvObjects::InventoryTag tag;
+			tag.info.id = sn;
+			tag.info.name = sn;
+			tag.serialNumber = sn;
+			tag.entity = ent;
+			tag.venue = ven;
+			tag.deviceType = "edgecore_eap101";
+			tag.devClass = "any";
+			Check(StorageService()->InventoryDB().CreateRecord(tag), "create inv " + sn);
+		};
+		addInv("aabbcc112233", "sn-ent-allowed", "");
+		addInv("AABBDD112233", "sn-ent-allowed", "sn-ven-allowed");
+		addInv("aabbee998877", "sn-ent-allowed", "sn-ven-denied");
+		addInv("aabbff445566", "sn-ent-other", "");
+		for (int i = 0; i < 55; ++i) {
+			char buf[32];
+			std::snprintf(buf, sizeof(buf), "deadbeef%04x", i);
+			addInv(buf, "sn-ent-other", "");
+		}
+
+		auto addSub = [](const std::string &sn, const std::string &opId, const std::string &subId) {
+			ProvObjects::SubscriberDevice dev;
+			dev.info.id = sn;
+			dev.info.name = sn;
+			dev.serialNumber = sn;
+			dev.operatorId = opId;
+			dev.subscriberId = subId;
+			dev.deviceType = "edgecore_eap101";
+			Check(StorageService()->SubscriberDeviceDB().CreateRecord(dev), "create sub " + sn);
+		};
+		addSub("112233aabbcc", "sn-op-1", "sub-1");
+		addSub("112233ddeeff", "sn-op-1", "sub-2");
+		addSub("112233998877", "sn-op-2", "sub-3");
+
+		ProvObjects::ManagementPolicy polInvOnly, polSubOnly, polDeny;
+		polInvOnly.info.id = "sn-pol-inv";
+		polInvOnly.info.name = "SN Inv Only";
+		polInvOnly.entries = {ProvObjects::ManagementPolicyEntry{{}, {"inventory"}, {"READ"}}};
+		polSubOnly.info.id = "sn-pol-sub";
+		polSubOnly.info.name = "SN Sub Only";
+		polSubOnly.entries = {ProvObjects::ManagementPolicyEntry{{}, {"subscriberDevice"}, {"READ"}}};
+		polDeny.info.id = "sn-pol-deny";
+		polDeny.info.name = "SN Deny";
+		polDeny.entries = {ProvObjects::ManagementPolicyEntry{{}, {"inventory"}, {"!READ"}}};
+		Check(StorageService()->PolicyDB().CreateRecord(polInvOnly), "create sn-pol-inv");
+		Check(StorageService()->PolicyDB().CreateRecord(polSubOnly), "create sn-pol-sub");
+		Check(StorageService()->PolicyDB().CreateRecord(polDeny), "create sn-pol-deny");
+
+		ProvObjects::ManagementRole r1, r2, r3, r4;
+		r1.info.id = "sn-role-inv";
+		r1.info.name = "SN Role Inv";
+		r1.entity = "sn-ent-allowed";
+		r1.managementPolicy = "sn-pol-inv";
+		r1.users = {"sn-user-inv"};
+		r2.info.id = "sn-role-deny";
+		r2.info.name = "SN Role Deny";
+		r2.venue = "sn-ven-denied";
+		r2.managementPolicy = "sn-pol-deny";
+		r2.users = {"sn-user-inv"};
+		r3.info.id = "sn-role-sub";
+		r3.info.name = "SN Role Sub";
+		r3.entity = "sn-op-1";
+		r3.managementPolicy = "sn-pol-sub";
+		r3.users = {"sn-user-sub"};
+		r4.info.id = "sn-role-ven";
+		r4.info.name = "SN Role Ven";
+		r4.venue = "sn-ven-allowed";
+		r4.managementPolicy = "sn-pol-inv";
+		r4.users = {"sn-user-ven"};
+		Check(StorageService()->RolesDB().CreateRecord(r1), "create sn-role-inv");
+		Check(StorageService()->RolesDB().CreateRecord(r2), "create sn-role-deny");
+		Check(StorageService()->RolesDB().CreateRecord(r3), "create sn-role-sub");
+		Check(StorageService()->RolesDB().CreateRecord(r4), "create sn-role-ven");
+
+		// 1. Search functionality (ROOT)
+		gMockTokenValid = true;
+		gMockTokenUserInfo = {};
+		gMockTokenUserInfo.userinfo.id = "sn-root";
+		gMockTokenUserInfo.userinfo.userRole = SecurityObjects::ROOT;
+
+		auto [stPrefix, snsPrefix] = runSearch("/api/v1/serialNumberSearch?search=AABB");
+		Check(stPrefix == 200 && snsPrefix.size() == 4, "prefix AABB -> 200 with 4 matches");
+		auto [stSuffix, snsSuffix] = runSearch("/api/v1/serialNumberSearch?search=*2233");
+		Check(stSuffix == 200 && snsSuffix.size() == 2, "suffix *2233 -> 200 with 2 matches");
+		auto [stEmpty, snsEmpty] = runSearch("/api/v1/serialNumberSearch?search=9999");
+		Check(stEmpty == 200 && snsEmpty.empty(), "no matches -> 200 empty array");
+		auto [stLimit, snsLimit] = runSearch("/api/v1/serialNumberSearch?search=deadbeef");
+		Check(stLimit == 200 && snsLimit.size() == 50, "server-side limit -> 50");
+
+		// 2. Input validation
+		Check(runSearch("/api/v1/serialNumberSearch").first == 400, "missing search -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=a").first == 400, "1 char -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=*a").first == 400, "* + 1 char -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=0123456789abcdef0123456789abcde").first == 400, "31 chars -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aa-bb").first == 400, "hyphen -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aa*bb").first == 400, "mid wildcard -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=**aa").first == 400, "double wildcard -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aa&operatorId=").first == 400, "empty operatorId -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aa&operatorId=sn-op-1&operatorId=sn-op-2").first == 400, "dup operatorId -> 400");
+
+		// 3. RBAC isolation
+		gMockTokenUserInfo.userinfo.id = "sn-user-inv";
+		gMockTokenUserInfo.userinfo.userRole = SecurityObjects::ADMIN;
+		auto [stInv, snsInv] = runSearch("/api/v1/serialNumberSearch?search=aabb");
+		Check(stInv == 200 && snsInv == std::vector<std::string>({"aabbcc112233", "AABBDD112233"}),
+			  "inv-only user sees exact scoped devices (ven-denied & ent-other excluded)");
+		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1").first == 403, "inv-only user operator search -> 403");
+
+		gMockTokenUserInfo.userinfo.id = "sn-user-ven";
+		auto [stVen, snsVen] = runSearch("/api/v1/serialNumberSearch?search=aabb");
+		Check(stVen == 200 && snsVen == std::vector<std::string>({"AABBDD112233"}),
+			  "venue-only user sees exact venue device only");
+
+		gMockTokenUserInfo.userinfo.id = "sn-user-sub";
+		auto [stSubOp1, snsSubOp1] = runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1");
+		Check(stSubOp1 == 200 && snsSubOp1 == std::vector<std::string>({"112233aabbcc", "112233ddeeff"}),
+			  "sub-only user sees exact sn-op-1 devices across subscribers");
+		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-2").first == 403, "sub-only user sn-op-2 -> 403");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb").first == 403, "sub-only user inventory -> 403");
+
+		gMockTokenUserInfo.userinfo.id = "sn-subscriber";
+		gMockTokenUserInfo.userinfo.userRole = SecurityObjects::SUBSCRIBER;
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb").first == 403, "subscriber principal -> 403");
+
+		// 4. Database failure propagation
+		gMockTokenUserInfo.userinfo.id = "sn-root";
+		gMockTokenUserInfo.userinfo.userRole = SecurityObjects::ROOT;
+		auto session = StorageService()->Pool().get();
+		session << "ALTER TABLE inventory RENAME TO inventory_unavailable", Poco::Data::Keywords::now;
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb").first == 500, "db failure -> 500");
+		session << "ALTER TABLE inventory_unavailable RENAME TO inventory", Poco::Data::Keywords::now;
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb").first == 200, "db recovery -> 200");
+
+		session << "ALTER TABLE sub_devices4 RENAME TO sub_devices4_unavailable", Poco::Data::Keywords::now;
+		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1").first == 500,
+			  "subscriber-device database failure -> 500");
+		session << "ALTER TABLE sub_devices4_unavailable RENAME TO sub_devices4", Poco::Data::Keywords::now;
+		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1").first == 200,
+			  "subscriber-device database recovery -> 200");
+	}
+
 } // namespace
 
 int main() {
@@ -662,6 +857,7 @@ int main() {
 		TestScopedNonRootDeltaAndAfter();
 		TestKeysetCanonicalizesCursor();
 		TestInventoryQueryFailure();
+		TestSerialNumberSearch();
 	} catch (const std::exception &e) {
 		std::cerr << "TEST FAILURE: " << e.what() << '\n';
 		exitCode = EXIT_FAILURE;

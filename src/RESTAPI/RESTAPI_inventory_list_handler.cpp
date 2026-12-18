@@ -167,52 +167,9 @@ namespace OpenWifi {
 		}
 
 		// Standard user flow:
-		std::vector<ProvObjects::ManagementRole> Roles;
-		std::set<std::string> AllowedEntities;
-		std::set<std::string> AllowedVenues;
-		std::set<std::string> DeniedVenues;
-		auto RoleAllowsDeviceRead = [&](const ProvObjects::ManagementRole &role) {
-			ProvObjects::ManagementPolicy Policy;
-			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy, ReadErrors)) {
-				return false;
-			}
-			return PolicyAllows(Policy, "inventory", Poco::Net::HTTPRequest::HTTP_GET);
-		};
-
-		if (FindAllUserRoles(UserInfo_.userinfo.id, Roles)) {
-			// 1. Process exact venue-scoped roles (ONLY exact venue, no child venue expansion)
-			for (const auto &role : Roles) {
-				if (!role.venue.empty()) {
-					if (RoleAllowsDeviceRead(role)) {
-						AllowedVenues.insert(role.venue);
-					} else {
-						DeniedVenues.insert(role.venue);
-					}
-				}
-			}
-
-			// 2. Process entity-scoped roles (Covers entity + all venues owned by entity, except denied exact venues)
-			for (const auto &role : Roles) {
-				if (role.venue.empty() && !role.entity.empty()) {
-					if (RoleAllowsDeviceRead(role)) {
-						AllowedEntities.insert(role.entity);
-						ProvObjects::Entity EntRec;
-						if (StorageService()->EntityDB().GetRecord("id", role.entity, EntRec, ReadErrors)) {
-							for (const auto &vId : EntRec.venues) {
-								if (!DeniedVenues.count(vId)) {
-									AllowedVenues.insert(vId);
-								}
-							}
-						}
-					}
-				}
-			}
-
-			// 3. Enforce shadowing: remove any explicitly denied exact venues
-			for (const auto &vId : DeniedVenues) {
-				AllowedVenues.erase(vId);
-			}
-		}
+		const auto Scope = ResolveInventoryReadScope(ReadErrors);
+		const auto &AllowedEntities = Scope.AllowedEntities;
+		const auto &AllowedVenues = Scope.AllowedVenues;
 
 		if (AllowedEntities.empty() && AllowedVenues.empty()) {
 			return SendEmpty();

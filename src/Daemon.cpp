@@ -17,7 +17,6 @@
 #include "FileDownloader.h"
 #include "FindCountry.h"
 #include "JobController.h"
-#include "SerialNumberCache.h"
 #include "Signup.h"
 #include "StorageService.h"
 #include "UI_Prov_WebSocketNotifications.h"
@@ -36,7 +35,7 @@ namespace OpenWifi {
 			instance_ = new Daemon(vDAEMON_PROPERTIES_FILENAME, vDAEMON_ROOT_ENV_VAR,
 								   vDAEMON_CONFIG_ENV_VAR, vDAEMON_APP_NAME, vDAEMON_BUS_TIMER,
 								   SubSystemVec{OpenWifi::StorageService(), DeviceTypeCache(),
-												ConfigurationValidator(), SerialNumberCache(),
+												ConfigurationValidator(),
 												AutoDiscovery(), JobController(),
 												UI_WebSocketClientServer(), FindCountryFromIP(),
 												FileDownloader(),

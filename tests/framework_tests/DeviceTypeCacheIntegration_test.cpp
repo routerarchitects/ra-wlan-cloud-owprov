@@ -44,7 +44,6 @@
 #include "RESTAPI/RESTAPI_venue_handler.h"
 #include "UI_Prov_WebSocketNotifications.h"
 #include "sdks/SDK_fms.h"
-#include "SerialNumberCache.h"
 #include "Signup.h"
 #include "StorageService.h"
 #include "framework/AppServiceRegistry.h"
@@ -733,13 +732,11 @@ int main() {
 	class TestApp : public Poco::Util::Application {};
 	TestApp app;
 	StorageService()->initialize(app);
-	SerialNumberCache()->initialize(app);
 	AutoDiscovery()->initialize(app);
 	Signup()->initialize(app);
 	DeviceTypeCache()->initialize(app);
 
 	Check(StorageService()->Start() == 0, "StorageService must start with SQLite");
-	Check(SerialNumberCache()->Start() == 0, "SerialNumberCache must start");
 	Check(DeviceTypeCache()->Start() == 0, "DeviceTypeCache must start");
 
 	int result = EXIT_SUCCESS;
@@ -755,7 +752,6 @@ int main() {
 	}
 
 	DeviceTypeCache()->Stop();
-	SerialNumberCache()->Stop();
 	StorageService()->Stop();
 	fmsServer.stop();
 	std::filesystem::remove_all(gTestDataDir);

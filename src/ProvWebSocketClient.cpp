@@ -4,7 +4,6 @@
 
 #include "ProvWebSocketClient.h"
 
-#include "SerialNumberCache.h"
 #include "StorageService.h"
 #include "framework/UI_WebSocketClientServer.h"
 #include "sdks/SDK_sec.h"
@@ -17,29 +16,6 @@ namespace OpenWifi {
 
 	ProvWebSocketClient::~ProvWebSocketClient() {
 		UI_WebSocketClientServer()->SetProcessor(nullptr);
-	}
-
-	void ProvWebSocketClient::ws_command_serial_number_search(const Poco::JSON::Object::Ptr &O,
-															  bool &Done, std::string &Answer) {
-		Done = false;
-		auto Prefix = ORM::Escape(O->get("serial_prefix").toString());
-		Poco::toLowerInPlace(Prefix);
-		Logger().information(Poco::format("serial_number_search: %s", Prefix));
-		if (!Prefix.empty()) {
-			const std::size_t maxLen = (Prefix.front() == '*') ? 31 : 30;
-			if (Prefix.length() <= maxLen) {
-				std::vector<std::string> Numbers;
-				SerialNumberCache()->FindNumbers(Prefix, 50, Numbers);
-				Poco::JSON::Array Arr;
-				for (const auto &i : Numbers)
-					Arr.add(i);
-				Poco::JSON::Object RetObj;
-				RetObj.set("serialNumbers", Arr);
-				std::ostringstream SS;
-				Poco::JSON::Stringifier::stringify(RetObj, SS);
-				Answer = SS.str();
-			}
-		}
 	}
 
 	void ProvWebSocketClient::ws_command_address_completion(const Poco::JSON::Object::Ptr &O,
@@ -129,10 +105,8 @@ namespace OpenWifi {
 				auto id = (uint64_t)O->get("id");
 				std::string Answer;
 				auto Command = O->get("command").toString();
-				if (Command == "serial_number_search" && O->has("serial_prefix")) {
-					ws_command_serial_number_search(O, Done, Answer);
-				} else if (UI_WebSocketClientServer()->GeoCodeEnabled() &&
-						   Command == "address_completion" && O->has("address")) {
+				if (UI_WebSocketClientServer()->GeoCodeEnabled() &&
+					Command == "address_completion" && O->has("address")) {
 					ws_command_address_completion(O, Done, Answer);
 				} else if (UI_WebSocketClientServer()->GeoCodeEnabled() &&
 						   Command == "subuser_search" && O->has("operatorId")) {

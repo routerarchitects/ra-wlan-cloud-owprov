@@ -29,6 +29,7 @@
 #include "RESTAPI/RESTAPI_operators_handler.h"
 #include "RESTAPI/RESTAPI_operators_list_handler.h"
 #include "RESTAPI/RESTAPI_overrides_handler.h"
+#include "RESTAPI/RESTAPI_serial_number_search_handler.h"
 #include "RESTAPI/RESTAPI_service_class_handler.h"
 #include "RESTAPI/RESTAPI_service_class_list_handler.h"
 #include "RESTAPI/RESTAPI_subscriber_handler.h"
@@ -79,7 +80,7 @@ namespace OpenWifi {
             RESTAPI_openroaming_gr_cert_handler, RESTAPI_openroaming_gr_list_certificates,
             RESTAPI_openroaming_orion_acct_handler, RESTAPI_openroaming_orion_list_acct_handler,
             RESTAPI_radiusendpoint_list_handler, RESTAPI_radius_endpoint_handler,
-            RESTAPI_authorization_deviceCommand_handler>(
+            RESTAPI_authorization_deviceCommand_handler, RESTAPI_serial_number_search_handler>(
 			Path, Bindings, L, S, TransactionId);
 	}
 
@@ -109,7 +110,7 @@ namespace OpenWifi {
             RESTAPI_openroaming_gr_cert_handler, RESTAPI_openroaming_gr_list_certificates,
             RESTAPI_openroaming_orion_acct_handler, RESTAPI_openroaming_orion_list_acct_handler,
             RESTAPI_radiusendpoint_list_handler, RESTAPI_radius_endpoint_handler,
-            RESTAPI_authorization_deviceCommand_handler>(
+            RESTAPI_authorization_deviceCommand_handler, RESTAPI_serial_number_search_handler>(
                     Path, Bindings, L, S,TransactionId);
 	}
 } // namespace OpenWifi
