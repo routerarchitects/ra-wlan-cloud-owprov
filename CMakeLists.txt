@@ -534,6 +534,7 @@ add_test(NAME redis_cache_test COMMAND redis_cache_test)
 add_executable(inventory_list_test
         tests/framework_tests/InventoryList_test.cpp
         src/RESTAPI/RESTAPI_inventory_list_handler.cpp
+        src/RESTAPI/RESTAPI_serial_number_search_handler.cpp
         src/StorageService.cpp
         src/framework/AuthCache.cpp
         src/framework/RedisCache.cpp

@@ -2296,6 +2296,48 @@ paths:
         404:
           $ref: '#/components/responses/NotFound'
 
+  /serialNumberSearch:
+    get:
+      tags:
+        - Inventory
+      operationId: searchSerialNumbers
+      summary: Search device serial numbers by prefix or suffix.
+      description: >-
+        Searches device serial numbers in PostgreSQL. When operatorId is omitted,
+        searches Inventory (requires READ permission on inventory and applies
+        the caller's entity/venue RBAC scope). When operatorId is provided,
+        searches subscriber devices belonging to that Operator (requires READ
+        permission on subscriberDevice and authorization for the Operator).
+        Returns at most 50 matching serial numbers.
+      parameters:
+        - in: query
+          name: search
+          required: true
+          description: Case-insensitive hexadecimal search term (2-30 hex characters). Prefix search by default; prefix with '*' for suffix search (e.g. '*2233').
+          schema:
+            type: string
+            pattern: '^\*?[0-9a-fA-F]{2,30}$'
+        - in: query
+          name: operatorId
+          required: false
+          description: Optional Operator UUID. When provided, searches subscriber devices for this Operator instead of Inventory.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        200:
+          description: Matching serial numbers (at most 50).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SerialNumberList'
+        400:
+          $ref: '#/components/responses/BadRequest'
+        403:
+          $ref: '#/components/responses/Unauthorized'
+        500:
+          description: Database query failure.
+
   /inventory:
     get:
       tags:
