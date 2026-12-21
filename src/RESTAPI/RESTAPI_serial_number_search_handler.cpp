@@ -55,7 +55,7 @@ namespace OpenWifi {
 		if (!RESTAPIHandler::ContinueProcessing()) {
 			return false;
 		}
-		if (Request->getMethod() == Poco::Net::HTTPRequest::HTTP_GET && !ParseSearchOperatorParam(Request->getURI(), OperatorId_)) {
+		if (Request->getMethod() == Poco::Net::HTTPRequest::HTTP_GET && (ParsedBody_ != nullptr || Request->getContentLength() > 0 || Request->has("Transfer-Encoding") || !ParseSearchOperatorParam(Request->getURI(), OperatorId_))) {
 			BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 			return false;
 		}
