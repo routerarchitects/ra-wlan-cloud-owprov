@@ -81,6 +81,7 @@ namespace OpenWifi {
 			return true;
 		}
 
+		const bool AllowCompatibilityAliases = (Poco::URI(Path).getPath() != "/api/v1/serialNumberSearch");
 		std::string UserId = UserInfo_.userinfo.id;
 		std::vector<ProvObjects::ManagementRole> Roles;
 		FindAllUserRoles(UserId, Roles);
@@ -93,7 +94,7 @@ namespace OpenWifi {
 				Logger_.information(fmt::format("AUTH_DEBUG: Policy ID '{}' not found in DB", role.managementPolicy));
 				return false;
 			}
-			bool res = PolicyAllows(Policy, Resource, Method);
+			bool res = PolicyAllows(Policy, Resource, Method, AllowCompatibilityAliases);
 			Logger_.information(fmt::format("AUTH_DEBUG: PolicyAllows(policy='{}', resource='{}', method='{}') -> {}", Policy.info.id, Resource, Method, res));
 			return res;
 		};
@@ -139,7 +140,7 @@ namespace OpenWifi {
 			}
 		}
 
-		if (IsScopeAuthorized(TargetEntity, TargetVenue, Resource, Method, &Reason)) {
+		if (IsScopeAuthorized(TargetEntity, TargetVenue, Resource, Method, &Reason, AllowCompatibilityAliases)) {
 			return true;
 		}
 
@@ -211,7 +212,7 @@ namespace OpenWifi {
 										   const std::string &TargetVenue,
 										   const std::string &Resource,
 										   const std::string &Method,
-										   std::string *Reason) {
+										   std::string *Reason, bool AllowCompatibilityAliases) {
 		if (HasRootPrivileges()) {
 			return true;
 		}
@@ -225,7 +226,7 @@ namespace OpenWifi {
 				Logger_.information(fmt::format("AUTH_DEBUG: Policy ID '{}' not found in DB", role.managementPolicy));
 				return false;
 			}
-			bool res = PolicyAllows(Policy, Resource, Method);
+			bool res = PolicyAllows(Policy, Resource, Method, AllowCompatibilityAliases);
 			Logger_.information(fmt::format("AUTH_DEBUG: PolicyAllows(policy='{}', resource='{}', method='{}') -> {}", Policy.info.id, Resource, Method, res));
 			return res;
 		};
@@ -800,7 +801,7 @@ namespace OpenWifi {
 	}
 
 	bool RESTAPIHandler::PolicyAllows(const ProvObjects::ManagementPolicy &Policy,
-									  const std::string &Resource, const std::string &Method) {
+									  const std::string &Resource, const std::string &Method, bool AllowCompatibilityAliases) {
 		std::string AccessRequired;
 		if (Method == Poco::Net::HTTPRequest::HTTP_GET)
 			AccessRequired = "READ";
@@ -817,13 +818,14 @@ namespace OpenWifi {
 			bool ResourceMatches = false;
 			for (const auto &res : entry.resources) {
 				if (Poco::icompare(res, Resource) == 0 || res == "*" ||
-					((Resource == "variable" || Resource == "variables") && Poco::icompare(res, "configuration") == 0) ||
-					(Resource == "map" && (Poco::icompare(res, "venue") == 0 || Poco::icompare(res, "entity") == 0)) ||
-					(Resource == "serviceClass" && (Poco::icompare(res, "operator") == 0 || Poco::icompare(res, "entity") == 0)) ||
-					(Resource == "subscriberDevice" && Poco::icompare(res, "inventory") == 0) ||
-					(Resource == "overrides" && Poco::icompare(res, "inventory") == 0) ||
-					(Resource == "op_contact" && Poco::icompare(res, "contact") == 0) ||
-					(Resource == "op_location" && Poco::icompare(res, "location") == 0)) {
+					(AllowCompatibilityAliases &&
+					 (((Resource == "variable" || Resource == "variables") && Poco::icompare(res, "configuration") == 0) ||
+					  (Resource == "map" && (Poco::icompare(res, "venue") == 0 || Poco::icompare(res, "entity") == 0)) ||
+					  (Resource == "serviceClass" && (Poco::icompare(res, "operator") == 0 || Poco::icompare(res, "entity") == 0)) ||
+					  (Resource == "subscriberDevice" && Poco::icompare(res, "inventory") == 0) ||
+					  (Resource == "overrides" && Poco::icompare(res, "inventory") == 0) ||
+					  (Resource == "op_contact" && Poco::icompare(res, "contact") == 0) ||
+					  (Resource == "op_location" && Poco::icompare(res, "location") == 0)))) {
 					ResourceMatches = true;
 					break;
 				}
@@ -953,6 +955,55 @@ namespace OpenWifi {
 		return AuthCache::GetInstance()->GetUserRoles(userId, Roles, AuthorizationReadErrors_);
 	}
 
+	InventoryReadScope RESTAPIHandler::ResolveInventoryReadScope(ORM::ReadErrors ReadErrors) {
+		InventoryReadScope Scope;
+
+		std::vector<ProvObjects::ManagementRole> Roles;
+		auto RoleAllowsDeviceRead = [&](const ProvObjects::ManagementRole &role) {
+			ProvObjects::ManagementPolicy Policy;
+			if (!AuthCache::GetInstance()->GetPolicy(role.managementPolicy, Policy, ReadErrors)) {
+				return false;
+			}
+			return PolicyAllows(Policy, "inventory", Poco::Net::HTTPRequest::HTTP_GET);
+		};
+
+		if (FindAllUserRoles(UserInfo_.userinfo.id, Roles)) {
+			// 1. Process exact venue-scoped roles (ONLY exact venue, no child venue expansion)
+			for (const auto &role : Roles) {
+				if (!role.venue.empty()) {
+					if (RoleAllowsDeviceRead(role)) {
+						Scope.AllowedVenues.insert(role.venue);
+					} else {
+						Scope.DeniedVenues.insert(role.venue);
+					}
+				}
+			}
+
+			// 2. Process entity-scoped roles (Covers entity + all venues owned by entity, except denied exact venues)
+			for (const auto &role : Roles) {
+				if (role.venue.empty() && !role.entity.empty()) {
+					if (RoleAllowsDeviceRead(role)) {
+						Scope.AllowedEntities.insert(role.entity);
+						ProvObjects::Entity EntRec;
+						if (StorageService()->EntityDB().GetRecord("id", role.entity, EntRec, ReadErrors)) {
+							for (const auto &vId : EntRec.venues) {
+								if (!Scope.DeniedVenues.count(vId)) {
+									Scope.AllowedVenues.insert(vId);
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// 3. Enforce shadowing: remove any explicitly denied exact venues
+			for (const auto &vId : Scope.DeniedVenues) {
+				Scope.AllowedVenues.erase(vId);
+			}
+		}
+		return Scope;
+	}
+
 	bool RESTAPIHandler::FindExistingRole(const std::string &userId, const std::string &entityId,
 										  const std::string &venueId,
 										  ProvObjects::ManagementRole &ExistingRole) {
@@ -1001,6 +1052,8 @@ namespace OpenWifi {
 	}
 
 	std::string RESTAPIHandler::GetResourceName(const std::string &Path) {
+		if (Poco::URI(Path).getPath() == "/api/v1/serialNumberSearch")
+			return HasParameter("operatorId") ? "subscriberDevice" : "inventory";
 		if (Path.find("/api/v1/entity") != std::string::npos)
 			return "entity";
 		if (Path.find("/api/v1/venue") != std::string::npos)

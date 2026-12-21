@@ -14,10 +14,12 @@
 
 #include "storage_inventory.h"
 #include <algorithm>
+#ifdef OWPROV_INVENTORY_TESTING
+#include <functional>
+#endif
 #include <set>
 #include "Kafka_ProvUpdater.h"
 #include "RESTObjects/RESTAPI_SecurityObjects.h"
-#include "SerialNumberCache.h"
 #include "StorageService.h"
 #include "fmt/format.h"
 #include "framework/MicroServiceFuncs.h"
@@ -29,6 +31,15 @@
 #include "sdks/SDK_gw.h"
 
 namespace OpenWifi {
+
+#ifdef OWPROV_INVENTORY_TESTING
+	namespace {
+		std::function<void(std::size_t)> gRrmPageHookForTesting;
+	}
+	void SetRrmPageHookForTesting(std::function<void(std::size_t)> Hook) {
+		gRrmPageHookForTesting = std::move(Hook);
+	}
+#endif
 
 	namespace {
 		constexpr const char *kSerialCanonicalUniqueIndex = "inventory_serial_canonical_unique_idx";
@@ -589,8 +600,6 @@ namespace OpenWifi {
 		}
 
 		if (CreatedNew) {
-			SerialNumberCache()->AddSerialNumber(CommittedDevice.serialNumber, CommittedDevice.deviceType);
-
 			std::string FullUUID;
 			if (!CommittedDevice.entity.empty()) {
 				FullUUID = StorageService()->EntityDB().Prefix() + ":" + CommittedDevice.entity;
@@ -656,26 +665,93 @@ namespace OpenWifi {
 		return Storage::ApplyConfigRules(Rules);
 	}
 
-	void InventoryDB::InitializeSerialCache() {
-		auto F = [](const ProvObjects::InventoryTag &T) -> bool {
-			SerialNumberCache()->AddSerialNumber(T.serialNumber, T.deviceType);
-			return true;
-		};
-		Iterate(F);
+	bool InventoryDB::GetRRMDeviceList(Types::UUIDvec_t &DeviceList, ORM::ReadErrors Errors) {
+		Types::UUIDvec_t Results;
+		std::string LastSerial;
+		std::size_t PageIndex = 0;
+		for (;;) {
+#ifdef OWPROV_INVENTORY_TESTING
+			if (PageIndex > 0 && gRrmPageHookForTesting)
+				gRrmPageHookForTesting(PageIndex);
+#endif
+			ProvObjects::InventoryTagVec Page;
+			bool QueryOk = false;
+			const std::string Where =
+				LastSerial.empty()
+					? ""
+					: ("serialNumber > '" + Poco::replace(LastSerial, "'", "''") + "'");
+			GetRecords(0, 50, Page, Where, " ORDER BY serialNumber ASC", &QueryOk);
+			if (!QueryOk) {
+				if (Errors == ORM::ReadErrors::Propagate)
+					throw ORM::ReadFailure();
+				return false;
+			}
+			if (Page.empty())
+				break;
+			for (const auto &T : Page) {
+				ProvObjects::DeviceRules Rules;
+				if (EvaluateDeviceRules(T, Rules, Errors) && Rules.rrm != "no" &&
+					Rules.rrm != "inherit") {
+					Results.push_back(Poco::toLower(T.serialNumber));
+				}
+			}
+			LastSerial = Page.back().serialNumber;
+			if (Page.size() < 50)
+				break;
+			++PageIndex;
+		}
+		std::sort(Results.begin(), Results.end());
+		DeviceList.insert(DeviceList.end(), Results.begin(), Results.end());
+		return true;
 	}
 
-	bool InventoryDB::GetRRMDeviceList(Types::UUIDvec_t &DeviceList, ORM::ReadErrors Errors) {
-		// get a local copy of the cache - this could be expensive.
-		auto C = SerialNumberCache()->GetCacheCopy();
+	bool InventoryDB::SearchSerialNumbers(const std::string &SearchTerm, bool IsSuffix,
+										  const InventoryReadScope &Scope,
+										  std::vector<std::string> &SerialNumbers,
+										  std::size_t Limit, ORM::ReadErrors Errors) {
+		SerialNumbers.clear();
+		if (Limit == 0 || (!Scope.AllowAll && Scope.AllowedEntities.empty() && Scope.AllowedVenues.empty()))
+			return true;
 
-		for (const auto &SerialNumber : C) {
-			ProvObjects::DeviceRules Rules;
-			if (EvaluateDeviceSerialNumberRules(SerialNumber, Rules, Errors)) {
-				if (Rules.rrm != "no" && Rules.rrm != "inherit")
-					DeviceList.push_back(SerialNumber);
+		std::string Pattern = Poco::toLower(SearchTerm);
+		Pattern = IsSuffix ? ("%" + Pattern) : (Pattern + "%");
+		std::vector<std::string> Params{Pattern};
+		std::string Where = "LOWER(serialNumber) LIKE ?";
+		if (!Scope.AllowAll) {
+			auto AppendIn = [&](const char *Col, const std::set<std::string> &Ids, bool Negate = false) {
+				std::string S = std::string(Col) + (Negate ? " NOT IN (" : " IN (");
+				for (std::size_t i = 0; i < Ids.size(); ++i)
+					S += (i == 0 ? "?" : ",?");
+				Params.insert(Params.end(), Ids.begin(), Ids.end());
+				return S + ")";
+			};
+			std::string EntityClause;
+			if (!Scope.AllowedEntities.empty()) {
+				EntityClause = AppendIn("entity", Scope.AllowedEntities);
+				if (!Scope.DeniedVenues.empty())
+					EntityClause = "(" + EntityClause + " AND (venue IS NULL OR venue='' OR " + AppendIn("venue", Scope.DeniedVenues, true) + "))";
 			}
+			if (!EntityClause.empty() && !Scope.AllowedVenues.empty())
+				Where += " AND (" + EntityClause + " OR " + AppendIn("venue", Scope.AllowedVenues) + ")";
+			else
+				Where += " AND " + (EntityClause.empty() ? AppendIn("venue", Scope.AllowedVenues) : EntityClause);
 		}
-		return true;
+		try {
+			Poco::Data::Session Session = Pool_.get();
+			Poco::Data::Statement Select(Session);
+			std::string Sql = "SELECT serialNumber FROM " + TableName_ + " WHERE " + Where + " ORDER BY LOWER(serialNumber) ASC, serialNumber ASC LIMIT " + std::to_string(Limit);
+			Select << ConvertParams(Sql), Poco::Data::Keywords::into(SerialNumbers);
+			for (auto &P : Params)
+				Select, Poco::Data::Keywords::use(P);
+			Select.execute();
+			return true;
+		} catch (const Poco::Exception &E) {
+			SerialNumbers.clear();
+			Logger_.log(E);
+			if (Errors == ORM::ReadErrors::Propagate)
+				throw ORM::ReadFailure();
+		}
+		return false;
 	}
 
     bool InventoryDB::GetDevicesForVenue(const std::string &venue_uuid, std::vector<std::string> &devices) {

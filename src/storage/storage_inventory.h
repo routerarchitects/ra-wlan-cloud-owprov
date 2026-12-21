@@ -15,11 +15,20 @@
 #pragma once
 
 #include <optional>
+#include <set>
+#include <vector>
 
 #include "RESTObjects/RESTAPI_ProvObjects.h"
 #include "framework/orm.h"
 
 namespace OpenWifi {
+	struct InventoryReadScope {
+		std::set<std::string> AllowedEntities;
+		std::set<std::string> AllowedVenues;
+		std::set<std::string> DeniedVenues;
+		bool AllowAll = false;
+	};
+
 	typedef Poco::Tuple<std::string, std::string, std::string, std::string, uint64_t, uint64_t,
 						std::string, std::string, std::string, std::string, std::string,
 						std::string, std::string, std::string, std::string, std::string,
@@ -37,8 +46,12 @@ namespace OpenWifi {
 								  const bool isConnection,
 								  const std::string &Platform = "");
 
-		void InitializeSerialCache();
 		bool GetRRMDeviceList(Types::UUIDvec_t &DeviceList, ORM::ReadErrors Errors = ORM::ReadErrors::Suppress);
+		bool SearchSerialNumbers(const std::string &SearchTerm, bool IsSuffix,
+								 const InventoryReadScope &Scope,
+								 std::vector<std::string> &SerialNumbers,
+								 std::size_t Limit = 50,
+								 ORM::ReadErrors Errors = ORM::ReadErrors::Propagate);
 
 		bool EvaluateDeviceIDRules(const std::string &id, ProvObjects::DeviceRules &Rules);
 		bool EvaluateDeviceSerialNumberRules(const std::string &serialNumber,

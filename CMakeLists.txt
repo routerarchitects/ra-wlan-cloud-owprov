@@ -167,6 +167,7 @@ add_executable(owprov
         src/RESTAPI/RESTAPI_inventory_handler.cpp src/RESTAPI/RESTAPI_inventory_handler.h
         src/RESTAPI/RESTAPI_managementPolicy_handler.cpp src/RESTAPI/RESTAPI_managementPolicy_handler.h
         src/RESTAPI/RESTAPI_inventory_list_handler.cpp src/RESTAPI/RESTAPI_inventory_list_handler.h
+        src/RESTAPI/RESTAPI_serial_number_search_handler.cpp src/RESTAPI/RESTAPI_serial_number_search_handler.h
         src/RESTAPI/RESTAPI_entity_list_handler.cpp src/RESTAPI/RESTAPI_entity_list_handler.h
         src/RESTAPI/RESTAPI_configurations_handler.cpp src/RESTAPI/RESTAPI_configurations_handler.h
         src/RESTAPI/RESTAPI_contact_list_handler.cpp src/RESTAPI/RESTAPI_contact_list_handler.h
@@ -193,7 +194,6 @@ add_executable(owprov
         src/sdks/SDK_analytics.cpp src/sdks/SDK_analytics.h
         src/sdks/SDK_prov.cpp src/sdks/SDK_prov.h
         src/sdks/SDK_sec.cpp src/sdks/SDK_sec.h
-        src/SerialNumberCache.h src/SerialNumberCache.cpp
         src/APConfig.cpp src/APConfig.h
         src/AutoDiscovery.cpp src/AutoDiscovery.h
         src/ConfigSanityChecker.cpp src/ConfigSanityChecker.h
@@ -312,7 +312,6 @@ add_executable(kafka_consumer_roles_test
         tests/framework_tests/KafkaConsumerRoles_test.cpp
         src/framework/KafkaManager.cpp
         src/framework/ALBserver.cpp
-        src/SerialNumberCache.cpp
 )
 target_compile_definitions(kafka_consumer_roles_test PRIVATE OWPROV_KAFKA_TESTING)
 target_link_libraries(kafka_consumer_roles_test PRIVATE
@@ -368,7 +367,6 @@ add_executable(inventory_lifecycle_integration_test
         src/AutoDiscovery.cpp
         src/APConfig.cpp
         src/ConfigSanityChecker.cpp
-        src/SerialNumberCache.cpp
         src/Signup.cpp
         src/StorageService.cpp
         src/RESTAPI/RESTAPI_inventory_handler.cpp
@@ -432,7 +430,6 @@ add_executable(device_type_cache_integration_test
         src/AutoDiscovery.cpp
         src/APConfig.cpp
         src/ConfigSanityChecker.cpp
-        src/SerialNumberCache.cpp
         src/Signup.cpp
         src/StorageService.cpp
         src/RESTAPI/RESTAPI_configurations_handler.cpp
@@ -537,8 +534,8 @@ add_test(NAME redis_cache_test COMMAND redis_cache_test)
 add_executable(inventory_list_test
         tests/framework_tests/InventoryList_test.cpp
         src/RESTAPI/RESTAPI_inventory_list_handler.cpp
+        src/RESTAPI/RESTAPI_serial_number_search_handler.cpp
         src/StorageService.cpp
-        src/SerialNumberCache.cpp
         src/framework/AuthCache.cpp
         src/framework/RedisCache.cpp
         src/framework/RESTAPI_Handler.cpp
@@ -582,6 +579,7 @@ target_link_libraries(inventory_list_test PRIVATE
         OpenSSL::SSL
         resolv
         fmt::fmt)
+target_compile_definitions(inventory_list_test PRIVATE OWPROV_INVENTORY_TESTING)
 
 add_test(NAME inventory_list_test COMMAND inventory_list_test)
 

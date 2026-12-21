@@ -59,6 +59,34 @@ namespace OpenWifi {
 		RunScript(Script);
 		return true;
 	}
+
+	bool SubscriberDeviceDB::SearchSerialNumbers(const std::string &OperatorId,
+												 const std::string &SearchTerm, bool IsSuffix,
+												 std::vector<std::string> &SerialNumbers,
+												 std::size_t Limit, ORM::ReadErrors Errors) {
+		SerialNumbers.clear();
+		if (OperatorId.empty() || Limit == 0)
+			return true;
+		try {
+			std::string OpParam = OperatorId;
+			std::string Pattern = Poco::toLower(SearchTerm);
+			Pattern = IsSuffix ? ("%" + Pattern) : (Pattern + "%");
+			Poco::Data::Session Session = Pool_.get();
+			Poco::Data::Statement Select(Session);
+			std::string Sql = "SELECT serialNumber FROM " + TableName_ + " WHERE operatorId = ? AND LOWER(serialNumber) LIKE ?"
+							  " ORDER BY LOWER(serialNumber) ASC, serialNumber ASC LIMIT " + std::to_string(Limit);
+			Select << ConvertParams(Sql), Poco::Data::Keywords::into(SerialNumbers),
+				Poco::Data::Keywords::use(OpParam), Poco::Data::Keywords::use(Pattern);
+			Select.execute();
+			return true;
+		} catch (const Poco::Exception &E) {
+			SerialNumbers.clear();
+			Logger_.log(E);
+			if (Errors == ORM::ReadErrors::Propagate)
+				throw ORM::ReadFailure();
+		}
+		return false;
+	}
 } // namespace OpenWifi
 
 template <>
