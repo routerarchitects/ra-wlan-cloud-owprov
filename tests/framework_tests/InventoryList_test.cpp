@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
 // Copyright (c) 2025 Infernet Systems Pvt Ltd
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -34,12 +36,14 @@
 #include "sdks/SDK_sec.h"
 
 namespace OpenWifi {
+	void SetRrmPageHookForTesting(std::function<void(std::size_t)> Hook);
 
 	namespace {
 		std::string gTestDataDir;
 		std::atomic<uint64_t> gUuidCounter{1};
 		SecurityObjects::UserInfoAndPolicy gMockTokenUserInfo;
 		bool gMockTokenValid = false;
+		std::string gMockRrmDefault = "no";
 	} // namespace
 
 	const std::string &MicroServiceDataDirectory() { return gTestDataDir; }
@@ -50,6 +54,8 @@ namespace OpenWifi {
 			return "sqlite";
 		if (Key == "storage.type.sqlite.db")
 			return "inventory_list_test.db";
+		if (Key == "rrm.default")
+			return gMockRrmDefault;
 		return DefaultValue;
 	}
 
@@ -882,6 +888,133 @@ namespace {
 			  "subscriber-device database recovery -> 200");
 	}
 
+	void TestGetRRMDeviceList() {
+		ClearInventoryTable();
+		gMockRrmDefault = "no";
+		struct HookGuard {
+			~HookGuard() { OpenWifi::SetRrmPageHookForTesting(nullptr); }
+		} hookGuard;
+
+		Types::UUIDvec_t list;
+		Check(StorageService()->InventoryDB().GetRRMDeviceList(list, ORM::ReadErrors::Propagate) &&
+				  list.empty(),
+			  "empty inventory -> empty RRM list");
+
+		ProvObjects::Entity ent;
+		ent.info.id = "rrm-ent";
+		ent.info.name = "RRM Ent";
+		ent.deviceRules.rrm = "yes";
+		Check(StorageService()->EntityDB().CreateRecord(ent), "create rrm-ent");
+
+		ProvObjects::Venue ven;
+		ven.info.id = "rrm-ven";
+		ven.info.name = "RRM Ven";
+		ven.entity = "rrm-ent";
+		ven.deviceRules.rrm = "yes";
+		Check(StorageService()->VenueDB().CreateRecord(ven), "create rrm-ven");
+
+		auto addRrmInv = [](const std::string &sn, const std::string &rrm,
+							const std::string &entId = "", const std::string &venId = "") {
+			ProvObjects::InventoryTag tag;
+			tag.info.id = sn;
+			tag.info.name = sn;
+			tag.serialNumber = sn;
+			tag.entity = entId;
+			tag.venue = venId;
+			tag.deviceType = "edgecore_eap101";
+			tag.devClass = "any";
+			tag.deviceRules.rrm = rrm;
+			Check(StorageService()->InventoryDB().CreateRecord(tag), "create rrm inv " + sn);
+		};
+
+		// Global default rrm.default is "no", different from parent venue/entity "yes":
+		// - explicit "yes" -> included (lowercased)
+		// - explicit "no" -> excluded
+		// - unresolved "inherit" -> falls back to global default "no" -> excluded
+		// - venue "inherit" (venue rrm="yes") -> venue overrides global default -> included
+		// - entity "inherit" (venue="", entity="rrm-ent") -> excluded due to pre-existing
+		//   InventoryDB::EvaluateDeviceRules() passing T.venue instead of T.entity to EntityDB
+		addRrmInv("AA0000000001", "yes");
+		addRrmInv("aa0000000002", "no");
+		addRrmInv("aa0000000003", "inherit");
+		addRrmInv("AA0000000004", "inherit", "rrm-ent", "rrm-ven");
+		addRrmInv("aa0000000005", "inherit", "rrm-ent", "");
+
+		// Seed 105 mixed-case devices across 50-row boundaries (eligible & excluded on both sides)
+		std::vector<std::string> expected{"aa0000000001", "aa0000000004"};
+		for (int i = 0; i < 105; ++i) {
+			char buf[32];
+			std::snprintf(buf, sizeof(buf), "BB%010X", i);
+			const bool eligible = (i % 2 == 0);
+			addRrmInv(buf, eligible ? "yes" : "no");
+			if (eligible)
+				expected.push_back(Poco::toLower(std::string(buf)));
+		}
+		std::sort(expected.begin(), expected.end());
+
+		list.clear();
+		Check(StorageService()->InventoryDB().GetRRMDeviceList(list, ORM::ReadErrors::Propagate),
+			  "GetRRMDeviceList across 101+ devices must succeed");
+		Check(list == expected,
+			  "GetRRMDeviceList must return complete sorted, lowercased, deduplicated eligible serials");
+
+		// Deterministic later-page database failure after page 0 succeeds (via test-only hook)
+		auto session = StorageService()->Pool().get();
+		bool injectedFailure = false;
+		OpenWifi::SetRrmPageHookForTesting([&](std::size_t page) {
+			if (page == 1 && !injectedFailure) {
+				injectedFailure = true;
+				session << "ALTER TABLE inventory RENAME TO inventory_unavailable",
+					Poco::Data::Keywords::now;
+			}
+		});
+		list = {"sentinel"};
+		bool threw = false;
+		try {
+			StorageService()->InventoryDB().GetRRMDeviceList(list, ORM::ReadErrors::Propagate);
+		} catch (const ORM::ReadFailure &) {
+			threw = true;
+		}
+		OpenWifi::SetRrmPageHookForTesting(nullptr);
+		session << "ALTER TABLE inventory_unavailable RENAME TO inventory", Poco::Data::Keywords::now;
+		Check(injectedFailure, "later-page failure hook must have fired on page 1");
+		Check(threw, "later-page ReadErrors::Propagate failure must throw ORM::ReadFailure");
+		Check(list == Types::UUIDvec_t{"sentinel"},
+			  "failed GetRRMDeviceList must not append partial results");
+
+		list.clear();
+		Check(StorageService()->InventoryDB().GetRRMDeviceList(list, ORM::ReadErrors::Propagate) &&
+				  list == expected,
+			  "GetRRMDeviceList must recover after DB recovery");
+
+		// Deterministic mutation-between-pages (F3):
+		// Keyset cursor after page 0 is BB000000002F (2 "AA..." + 48 "BB..." rows).
+		// On page 1: delete pre-cursor excluded row BB0000000001, insert pre-cursor eligible
+		// row AA0000000000 (not seen by this scan), and insert post-cursor eligible row
+		// cc0000000002 (included on a later page). Continuously eligible devices—including
+		// boundary-eligible BB0000000030—are neither skipped nor duplicated.
+		bool mutated = false;
+		OpenWifi::SetRrmPageHookForTesting([&](std::size_t page) {
+			if (page == 1 && !mutated) {
+				mutated = true;
+				StorageService()->InventoryDB().DeleteRecord("serialNumber", "BB0000000001");
+				addRrmInv("AA0000000000", "yes");
+				addRrmInv("cc0000000002", "yes");
+			}
+		});
+		list.clear();
+		Check(StorageService()->InventoryDB().GetRRMDeviceList(list, ORM::ReadErrors::Propagate),
+			  "GetRRMDeviceList with mutation between pages must succeed");
+		OpenWifi::SetRrmPageHookForTesting(nullptr);
+		Check(mutated, "mutation hook must have executed on page 1");
+		expected.push_back("cc0000000002");
+		std::sort(expected.begin(), expected.end());
+		Check(list == expected,
+			  "continuously eligible devices must not be skipped or duplicated; pre-cursor insert excluded and post-cursor insert included");
+		Check(std::count(list.begin(), list.end(), "bb0000000030") == 1,
+			  "boundary-eligible device bb0000000030 must appear exactly once");
+	}
+
 } // namespace
 
 int main() {
@@ -900,6 +1033,7 @@ int main() {
 		TestKeysetCanonicalizesCursor();
 		TestInventoryQueryFailure();
 		TestSerialNumberSearch();
+		TestGetRRMDeviceList();
 	} catch (const std::exception &e) {
 		std::cerr << "TEST FAILURE: " << e.what() << '\n';
 		exitCode = EXIT_FAILURE;

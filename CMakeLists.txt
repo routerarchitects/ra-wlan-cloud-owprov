@@ -579,6 +579,7 @@ target_link_libraries(inventory_list_test PRIVATE
         OpenSSL::SSL
         resolv
         fmt::fmt)
+target_compile_definitions(inventory_list_test PRIVATE OWPROV_INVENTORY_TESTING)
 
 add_test(NAME inventory_list_test COMMAND inventory_list_test)
 

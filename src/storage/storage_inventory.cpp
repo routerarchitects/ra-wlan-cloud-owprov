@@ -14,6 +14,9 @@
 
 #include "storage_inventory.h"
 #include <algorithm>
+#ifdef OWPROV_INVENTORY_TESTING
+#include <functional>
+#endif
 #include <set>
 #include "Kafka_ProvUpdater.h"
 #include "RESTObjects/RESTAPI_SecurityObjects.h"
@@ -28,6 +31,15 @@
 #include "sdks/SDK_gw.h"
 
 namespace OpenWifi {
+
+#ifdef OWPROV_INVENTORY_TESTING
+	namespace {
+		std::function<void(std::size_t)> gRrmPageHookForTesting;
+	}
+	void SetRrmPageHookForTesting(std::function<void(std::size_t)> Hook) {
+		gRrmPageHookForTesting = std::move(Hook);
+	}
+#endif
 
 	namespace {
 		constexpr const char *kSerialCanonicalUniqueIndex = "inventory_serial_canonical_unique_idx";
@@ -655,20 +667,38 @@ namespace OpenWifi {
 
 	bool InventoryDB::GetRRMDeviceList(Types::UUIDvec_t &DeviceList, ORM::ReadErrors Errors) {
 		Types::UUIDvec_t Results;
-		const bool Ok = Iterate(
-			[&](const ProvObjects::InventoryTag &T) -> bool {
+		std::string LastSerial;
+		std::size_t PageIndex = 0;
+		for (;;) {
+#ifdef OWPROV_INVENTORY_TESTING
+			if (PageIndex > 0 && gRrmPageHookForTesting)
+				gRrmPageHookForTesting(PageIndex);
+#endif
+			ProvObjects::InventoryTagVec Page;
+			bool QueryOk = false;
+			const std::string Where =
+				LastSerial.empty()
+					? ""
+					: ("serialNumber > '" + Poco::replace(LastSerial, "'", "''") + "'");
+			GetRecords(0, 50, Page, Where, " ORDER BY serialNumber ASC", &QueryOk);
+			if (!QueryOk) {
+				if (Errors == ORM::ReadErrors::Propagate)
+					throw ORM::ReadFailure();
+				return false;
+			}
+			if (Page.empty())
+				break;
+			for (const auto &T : Page) {
 				ProvObjects::DeviceRules Rules;
 				if (EvaluateDeviceRules(T, Rules, Errors) && Rules.rrm != "no" &&
 					Rules.rrm != "inherit") {
 					Results.push_back(Poco::toLower(T.serialNumber));
 				}
-				return true;
-			},
-			"", Errors);
-		if (!Ok) {
-			if (Errors == ORM::ReadErrors::Propagate)
-				throw ORM::ReadFailure();
-			return false;
+			}
+			LastSerial = Page.back().serialNumber;
+			if (Page.size() < 50)
+				break;
+			++PageIndex;
 		}
 		std::sort(Results.begin(), Results.end());
 		DeviceList.insert(DeviceList.end(), Results.begin(), Results.end());
