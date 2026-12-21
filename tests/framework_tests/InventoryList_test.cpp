@@ -195,6 +195,11 @@ namespace {
 			: response_(resp), params_(new Poco::Net::HTTPServerParams) {}
 
 		std::istream &stream() override { return emptyBody_; }
+		void setBody(const std::string &body) {
+			emptyBody_.str(body);
+			emptyBody_.clear();
+			setContentLength(static_cast<std::streamsize>(body.size()));
+		}
 		const Poco::Net::SocketAddress &clientAddress() const override { return clientAddr_; }
 		const Poco::Net::SocketAddress &serverAddress() const override { return serverAddr_; }
 		const Poco::Net::HTTPServerParams &serverParams() const override { return *params_; }
@@ -649,12 +654,22 @@ namespace {
 
 	void TestSerialNumberSearch() {
 		ClearInventoryTable();
-		auto runSearch = [](const std::string &uri) {
+		auto runSearch = [](const std::string &uri, const std::string &body = "",
+							const std::string &transferEncoding = "",
+							const std::string &contentType = "application/json") {
 			MockHTTPServerResponse resp;
 			MockHTTPServerRequest req(resp);
 			req.setMethod(Poco::Net::HTTPRequest::HTTP_GET);
 			req.setURI(uri);
 			req.set("Authorization", "Bearer test-token");
+			if (!body.empty()) {
+				req.setBody(body);
+				if (!contentType.empty())
+					req.setContentType(contentType);
+			}
+			if (!transferEncoding.empty()) {
+				req.set("Transfer-Encoding", transferEncoding);
+			}
 			RESTAPIHandler::BindingMap bindings;
 			RESTAPI_GenericServerAccounting server;
 			RESTAPI_serial_number_search_handler handler(bindings, Poco::Logger::root(), server, 1, false);
@@ -667,18 +682,27 @@ namespace {
 					for (std::size_t i = 0; i < arr->size(); ++i)
 						sns.push_back(arr->getElement<std::string>(i));
 				}
+			} else if (resp.getStatus() != Poco::Net::HTTPResponse::HTTP_OK) {
+				Check(resp.Body().find("serialNumbers") == std::string::npos,
+					  "rejected request must not return serialNumbers");
 			}
 			return std::make_pair(static_cast<int>(resp.getStatus()), sns);
 		};
 
-		ProvObjects::Entity entAllowed, entOther;
+		ProvObjects::Entity entAllowed, entOther, entOp1, entOp2;
 		entAllowed.info.id = "sn-ent-allowed";
 		entAllowed.info.name = "SN Allowed";
 		entAllowed.venues = {"sn-ven-allowed", "sn-ven-denied"};
 		entOther.info.id = "sn-ent-other";
 		entOther.info.name = "SN Other";
+		entOp1.info.id = "sn-op1-ent";
+		entOp1.info.name = "SN Op1 Ent";
+		entOp2.info.id = "sn-op2-ent";
+		entOp2.info.name = "SN Op2 Ent";
 		Check(StorageService()->EntityDB().CreateRecord(entAllowed), "create sn-ent-allowed");
 		Check(StorageService()->EntityDB().CreateRecord(entOther), "create sn-ent-other");
+		Check(StorageService()->EntityDB().CreateRecord(entOp1), "create sn-op1-ent");
+		Check(StorageService()->EntityDB().CreateRecord(entOp2), "create sn-op2-ent");
 
 		ProvObjects::Venue venAllowed, venDenied;
 		venAllowed.info.id = "sn-ven-allowed";
@@ -693,8 +717,10 @@ namespace {
 		ProvObjects::Operator op1, op2;
 		op1.info.id = "sn-op-1";
 		op1.info.name = "SN Op 1";
+		op1.entityId = "sn-op1-ent";
 		op2.info.id = "sn-op-2";
 		op2.info.name = "SN Op 2";
+		op2.entityId = "sn-op2-ent";
 		Check(StorageService()->OperatorDB().CreateRecord(op1), "create sn-op-1");
 		Check(StorageService()->OperatorDB().CreateRecord(op2), "create sn-op-2");
 
@@ -760,7 +786,7 @@ namespace {
 		r2.users = {"sn-user-inv"};
 		r3.info.id = "sn-role-sub";
 		r3.info.name = "SN Role Sub";
-		r3.entity = "sn-op-1";
+		r3.entity = "sn-op1-ent";
 		r3.managementPolicy = "sn-pol-sub";
 		r3.users = {"sn-user-sub"};
 		r4.info.id = "sn-role-ven";
@@ -798,6 +824,18 @@ namespace {
 		Check(runSearch("/api/v1/serialNumberSearch?search=**aa").first == 400, "double wildcard -> 400");
 		Check(runSearch("/api/v1/serialNumberSearch?search=aa&operatorId=").first == 400, "empty operatorId -> 400");
 		Check(runSearch("/api/v1/serialNumberSearch?search=aa&operatorId=sn-op-1&operatorId=sn-op-2").first == 400, "dup operatorId -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1&entity=sn-ent-allowed").first == 400,
+			  "conflicting entity query param -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1&venue=sn-ven-allowed").first == 400,
+			  "conflicting venue query param -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb", R"({"entity":"sn-ent-allowed"})").first == 400,
+			  "GET with JSON entity body -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb", R"({"venue":"sn-ven-allowed"})").first == 400,
+			  "GET with JSON venue body -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb", "not-json", "", "text/plain").first == 400,
+			  "GET with non-JSON body -> 400");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb", "", "chunked").first == 400,
+			  "GET with Transfer-Encoding -> 400");
 
 		// 3. RBAC isolation
 		gMockTokenUserInfo.userinfo.id = "sn-user-inv";
@@ -829,12 +867,16 @@ namespace {
 		auto session = StorageService()->Pool().get();
 		session << "ALTER TABLE inventory RENAME TO inventory_unavailable", Poco::Data::Keywords::now;
 		Check(runSearch("/api/v1/serialNumberSearch?search=aabb").first == 500, "db failure -> 500");
+		Check(runSearch("/api/v1/serialNumberSearch?search=aabb", R"({"entity":"sn-ent-allowed"})").first == 400,
+			  "rejected GET body must not invoke inventory search");
 		session << "ALTER TABLE inventory_unavailable RENAME TO inventory", Poco::Data::Keywords::now;
 		Check(runSearch("/api/v1/serialNumberSearch?search=aabb").first == 200, "db recovery -> 200");
 
 		session << "ALTER TABLE sub_devices4 RENAME TO sub_devices4_unavailable", Poco::Data::Keywords::now;
 		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1").first == 500,
 			  "subscriber-device database failure -> 500");
+		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1&entity=sn-ent-allowed").first == 400,
+			  "rejected conflicting query must not invoke subscriber-device search");
 		session << "ALTER TABLE sub_devices4_unavailable RENAME TO sub_devices4", Poco::Data::Keywords::now;
 		Check(runSearch("/api/v1/serialNumberSearch?search=112233&operatorId=sn-op-1").first == 200,
 			  "subscriber-device database recovery -> 200");
