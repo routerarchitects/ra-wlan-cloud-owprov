@@ -251,6 +251,7 @@ namespace OpenWifi {
 		LocationDB_ = std::make_unique<OpenWifi::LocationDB>(dbType_, *Pool_, Logger());
 		ContactDB_ = std::make_unique<OpenWifi::ContactDB>(dbType_, *Pool_, Logger());
 		InventoryDB_ = std::make_unique<OpenWifi::InventoryDB>(dbType_, *Pool_, Logger());
+		JobsDB_ = std::make_unique<OpenWifi::JobsDB>(dbType_, *Pool_, Logger());
 		RolesDB_ = std::make_unique<OpenWifi::ManagementRoleDB>(dbType_, *Pool_, Logger());
 		ConfigurationDB_ = std::make_unique<OpenWifi::ConfigurationDB>(dbType_, *Pool_, Logger());
 		TagsDictionaryDB_ = std::make_unique<OpenWifi::TagsDictionaryDB>(dbType_, *Pool_, Logger());
@@ -334,6 +335,10 @@ namespace OpenWifi {
 		}
 		if (!RolesDB_->Create()) {
 			poco_critical(Logger(), "RolesDB initialization or migration reported failure. Halting daemon startup.");
+			return -1;
+		}
+		if (dbType_ == OpenWifi::pgsql && !JobsDB_->Create()) {
+			poco_critical(Logger(), "JobsDB initialization failed. Halting daemon startup.");
 			return -1;
 		}
 		ConfigurationDB_->Create();

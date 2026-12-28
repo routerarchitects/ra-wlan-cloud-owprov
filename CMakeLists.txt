@@ -149,6 +149,7 @@ add_executable(owprov
         src/storage/storage_location.cpp src/storage/storage_location.h
         src/storage/storage_contact.cpp src/storage/storage_contact.h
         src/storage/storage_inventory.cpp src/storage/storage_inventory.h
+        src/storage/storage_jobs.cpp src/storage/storage_jobs.h
         src/storage/storage_management_roles.cpp src/storage/storage_management_roles.h
         src/storage/storage_configurations.cpp src/storage/storage_configurations.h
         src/storage/storage_tags.cpp src/storage/storage_tags.h
@@ -385,6 +386,7 @@ add_executable(inventory_lifecycle_integration_test
         src/storage/storage_glblraccounts.cpp
         src/storage/storage_glblrcerts.cpp
         src/storage/storage_inventory.cpp
+        src/storage/storage_jobs.cpp
         src/storage/storage_location.cpp
         src/storage/storage_management_roles.cpp
         src/storage/storage_maps.cpp
@@ -451,6 +453,7 @@ add_executable(device_type_cache_integration_test
         src/storage/storage_glblraccounts.cpp
         src/storage/storage_glblrcerts.cpp
         src/storage/storage_inventory.cpp
+        src/storage/storage_jobs.cpp
         src/storage/storage_location.cpp
         src/storage/storage_management_roles.cpp
         src/storage/storage_maps.cpp
@@ -553,6 +556,7 @@ add_executable(inventory_list_test
         src/storage/storage_location.cpp
         src/storage/storage_contact.cpp
         src/storage/storage_inventory.cpp
+        src/storage/storage_jobs.cpp
         src/storage/storage_management_roles.cpp
         src/storage/storage_configurations.cpp
         src/storage/storage_tags.cpp

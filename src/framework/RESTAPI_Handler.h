@@ -424,6 +424,16 @@ namespace OpenWifi {
 			Poco::JSON::Stringifier::stringify(ErrorObject, Answer);
 		}
 
+		inline void Conflict(const OpenWifi::RESTAPI::Errors::msg &E) {
+			PrepareResponse(Poco::Net::HTTPResponse::HTTP_CONFLICT);
+			Poco::JSON::Object ErrorObject;
+			ErrorObject.set("ErrorCode", 409);
+			ErrorObject.set("ErrorDetails", Request->getMethod());
+			ErrorObject.set("ErrorDescription", fmt::format("{}: {}", E.err_num, E.err_txt));
+			std::ostream &Answer = Response->send();
+			Poco::JSON::Stringifier::stringify(ErrorObject, Answer);
+		}
+
 		inline void UnAuthorized(const OpenWifi::RESTAPI::Errors::msg &E,
 								 const std::string &Extra = "") {
 			PrepareResponse(Poco::Net::HTTPResponse::HTTP_FORBIDDEN);

@@ -1,0 +1,337 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+ * Copyright (c) 2025 Infernet Systems Pvt Ltd
+ */
+
+#include "storage/storage_jobs.h"
+
+#include <sstream>
+
+#include "Poco/Data/Session.h"
+#include "Poco/Data/Statement.h"
+#include "Poco/JSON/Object.h"
+#include "Poco/JSON/Parser.h"
+#include "Poco/Tuple.h"
+#include "fmt/format.h"
+#include "framework/DbTransaction.h"
+
+namespace OpenWifi {
+
+	namespace {
+		using JobRowTuple =
+			Poco::Tuple<std::string, std::string, std::string, std::string, std::string,
+						std::string, std::string, Poco::Int64, int, int, std::string>;
+
+		constexpr const char *kSelectCols =
+			"id, type, venue_id, COALESCE(revision, ''), requested_by, status, owner_instance, "
+			"CAST(lease_generation AS bigint), CAST(attempt_count AS int), CAST(max_attempts AS int), devices::text";
+
+		bool ParseDevices(const std::string &JobId, const std::string &RawJson, Poco::Logger &Logger, std::map<std::string, std::string> &Devices) {
+			Devices.clear();
+			auto Reject = [&](const std::string &Reason) {
+				Devices.clear();
+				poco_error(Logger, fmt::format("Invalid devices JSON for durable job {}: {}", JobId, Reason));
+				return false;
+			};
+			if (RawJson.empty())
+				return Reject("empty");
+			try {
+				const auto Parsed = Poco::JSON::Parser().parse(RawJson);
+				if (Parsed.type() != typeid(Poco::JSON::Object::Ptr))
+					return Reject("non-object");
+				auto Obj = Parsed.extract<Poco::JSON::Object::Ptr>();
+				if (Obj.isNull())
+					return Reject("null object");
+				for (const auto &[Key, Val] : *Obj) {
+					if (Key.empty() || !Val.isString())
+						return Reject("malformed entry");
+					const auto State = Val.convert<std::string>();
+					if (State != "pending" && State != "processed" && State != "failed")
+						return Reject(fmt::format("invalid state '{}' for '{}'", State, Key));
+					Devices.emplace(Key, State);
+				}
+				return true;
+			} catch (const Poco::Exception &E) {
+				return Reject(E.displayText());
+			} catch (...) {
+				return Reject("parse error");
+			}
+		}
+
+		DurableJobRecord RowToRecord(const JobRowTuple &R, Poco::Logger &Logger) {
+			DurableJobRecord J;
+			J.id = R.get<0>();
+			J.type = R.get<1>();
+			J.venue_id = R.get<2>();
+			if (!R.get<3>().empty())
+				J.revision = R.get<3>();
+			J.requested_by = R.get<4>();
+			J.status = R.get<5>();
+			J.owner_instance = R.get<6>();
+			J.lease_generation = static_cast<std::uint64_t>(R.get<7>());
+			J.attempt_count = static_cast<std::uint32_t>(R.get<8>());
+			J.max_attempts = static_cast<std::uint32_t>(R.get<9>());
+			J.valid_devices = ParseDevices(J.id, R.get<10>(), Logger, J.devices);
+			return J;
+		}
+
+		template <typename Fn>
+		bool RunJobQuery(OpenWifi::DBType Type, Poco::Data::SessionPool &Pool, Poco::Logger &Logger, std::vector<DurableJobRecord> &Out, Fn BuildStmt) {
+			Out.clear();
+			if (Type != OpenWifi::DBType::pgsql)
+				return false;
+			try {
+				Poco::Data::Session Session = Pool.get();
+				Poco::Data::Statement Stmt(Session);
+				std::vector<JobRowTuple> Rows;
+				BuildStmt(Stmt, Rows);
+				Stmt.execute();
+				for (const auto &R : Rows)
+					Out.push_back(RowToRecord(R, Logger));
+				return true;
+			} catch (const Poco::Exception &E) {
+				Logger.log(E);
+			}
+			return false;
+		}
+
+		template <typename Fn>
+		bool ExecJobUpdate(OpenWifi::DBType Type, Poco::Data::SessionPool &Pool, Poco::Logger &Logger, bool *Matched, Fn BuildStmt) {
+			if (Matched != nullptr)
+				*Matched = false;
+			if (Type != OpenWifi::DBType::pgsql)
+				return false;
+			try {
+				Poco::Data::Session Session = Pool.get();
+				Poco::Data::Statement Stmt(Session);
+				std::string ReturnedId;
+				BuildStmt(Stmt, ReturnedId);
+				Stmt.execute();
+				if (Matched != nullptr)
+					*Matched = !ReturnedId.empty();
+				return true;
+			} catch (const Poco::Exception &E) {
+				Logger.log(E);
+			}
+			return false;
+		}
+	} // namespace
+
+	JobsDB::JobsDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L) : Type_(T), Pool_(P), Logger_(L) {}
+
+	std::string JobsDB::ConvertParams(const std::string &Sql) const {
+		std::string Out;
+		Out.reserve(Sql.size() * 2 + 1);
+		int Idx = 1;
+		for (char C : Sql)
+			Out += (C == '?') ? ("$" + std::to_string(Idx++)) : std::string(1, C);
+		return Out;
+	}
+
+	bool JobsDB::Create() {
+		if (Type_ != OpenWifi::DBType::pgsql)
+			return false;
+		try {
+			Poco::Data::Session Session = Pool_.get();
+			Session << "CREATE TABLE IF NOT EXISTS jobs "
+					   "(id TEXT PRIMARY KEY, type TEXT NOT NULL, venue_id TEXT NOT NULL, "
+					   "revision TEXT NULL, requested_by TEXT NOT NULL, status TEXT NOT NULL, "
+					   "owner_instance TEXT NOT NULL, lease_generation BIGINT NOT NULL, "
+					   "lease_expires_at TIMESTAMPTZ NOT NULL, attempt_count INTEGER NOT NULL, "
+					   "max_attempts INTEGER NOT NULL, devices JSONB NOT NULL, "
+					   "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), completed_at TIMESTAMPTZ NULL)",
+				Poco::Data::Keywords::now;
+			Session << "CREATE INDEX IF NOT EXISTS jobs_status_lease_idx ON jobs (status, lease_expires_at)",
+				Poco::Data::Keywords::now;
+			Session << "CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_running_per_venue_idx ON jobs (venue_id) WHERE status = 'running'",
+				Poco::Data::Keywords::now;
+			return true;
+		} catch (const Poco::Exception &E) {
+			Logger_.log(E);
+		}
+		return false;
+	}
+
+	CreateJobStatus JobsDB::CreateVenueJob(
+		const std::string &Id, const std::string &Type, const std::string &VenueId,
+		const std::optional<std::string> &Revision, const std::string &RequestedBy,
+		const std::vector<std::string> &SerialNumbers, const std::string &OwnerInstance,
+		std::uint64_t LeaseDurationSec, std::uint32_t MaxAttempts,
+		DurableJobRecord &CreatedJob) {
+		if (Type_ != OpenWifi::DBType::pgsql)
+			return CreateJobStatus::Error;
+		try {
+			std::map<std::string, std::string> DeviceStates;
+			Poco::JSON::Object DevicesObj;
+			for (const auto &Sn : SerialNumbers) {
+				if (DeviceStates.emplace(Sn, "pending").second)
+					DevicesObj.set(Sn, "pending");
+			}
+			std::ostringstream OS;
+			DevicesObj.stringify(OS);
+			std::string DevicesJson = OS.str();
+
+			Poco::Data::Session Session = Pool_.get();
+			Session.begin();
+			try {
+				std::string tId = Id, tType = Type, tVenue = VenueId, tRev = Revision.value_or(""), tReq = RequestedBy, tOwner = OwnerInstance;
+				Poco::Int64 tLease = static_cast<Poco::Int64>(LeaseDurationSec);
+				int tMax = static_cast<int>(MaxAttempts);
+				Poco::Data::Statement Stmt(Session);
+				std::string Sql =
+					"INSERT INTO jobs "
+					"(id, type, venue_id, revision, requested_by, status, owner_instance, "
+					"lease_generation, lease_expires_at, attempt_count, max_attempts, devices, "
+					"created_at, completed_at) VALUES (?, ?, ?, " +
+					std::string(Revision.has_value() ? "?" : "NULL") +
+					", ?, 'running', ?, 1, NOW() + (CAST(? AS bigint) * INTERVAL '1 second'), "
+					"1, ?, CAST(? AS jsonb), NOW(), NULL)";
+				Stmt << ConvertParams(Sql), Poco::Data::Keywords::use(tId),
+					Poco::Data::Keywords::use(tType), Poco::Data::Keywords::use(tVenue);
+				if (Revision.has_value())
+					Stmt, Poco::Data::Keywords::use(tRev);
+				Stmt, Poco::Data::Keywords::use(tReq), Poco::Data::Keywords::use(tOwner),
+					Poco::Data::Keywords::use(tLease), Poco::Data::Keywords::use(tMax),
+					Poco::Data::Keywords::use(DevicesJson);
+				Stmt.execute();
+				Session.commit();
+
+				CreatedJob = DurableJobRecord{Id, Type, VenueId, Revision, RequestedBy, "running",OwnerInstance, 1, 1, MaxAttempts, std::move(DeviceStates)};
+				return CreateJobStatus::Created;
+			} catch (const Poco::Exception &E) {
+				try {
+					Session.rollback();
+				} catch (...) {
+				}
+				if (detail::ExtractSqlState(E) == "23505" &&
+					(E.displayText().find("jobs_one_running_per_venue_idx") != std::string::npos ||
+					 E.message().find("jobs_one_running_per_venue_idx") != std::string::npos)) {
+					return CreateJobStatus::Conflict;
+				}
+				Logger_.log(E);
+			}
+		} catch (const Poco::Exception &E) {
+			Logger_.log(E);
+		}
+		return CreateJobStatus::Error;
+	}
+
+	bool JobsDB::ClaimExpiredJobs(const std::string &NewOwnerInstance,
+								  std::uint64_t LeaseDurationSec, std::uint32_t Limit,
+								  std::vector<DurableJobRecord> &ClaimedJobs) {
+		ClaimedJobs.clear();
+		if (Type_ != OpenWifi::DBType::pgsql)
+			return false;
+		if (Limit == 0)
+			return true;
+		std::string tOwner = NewOwnerInstance;
+		Poco::Int64 tLease = static_cast<Poco::Int64>(LeaseDurationSec);
+		int tLimit = static_cast<int>(Limit);
+		return RunJobQuery(Type_, Pool_, Logger_, ClaimedJobs, [&](auto &S, auto &R) {
+			S << ConvertParams(
+					 "UPDATE jobs "
+					 "SET owner_instance = ?, lease_generation = lease_generation + 1, "
+					 "attempt_count = attempt_count + 1, "
+					 "lease_expires_at = NOW() + (CAST(? AS bigint) * INTERVAL '1 second') "
+					 "WHERE id IN (SELECT id FROM jobs "
+					 "WHERE status = 'running' AND lease_expires_at < NOW() "
+					 "AND attempt_count < max_attempts ORDER BY created_at LIMIT CAST(? AS int) "
+					 "FOR UPDATE SKIP LOCKED) "
+					 "AND status = 'running' AND lease_expires_at < NOW() "
+					 "AND attempt_count < max_attempts RETURNING " +
+					 std::string(kSelectCols)),
+				Poco::Data::Keywords::into(R), Poco::Data::Keywords::use(tOwner),
+				Poco::Data::Keywords::use(tLease), Poco::Data::Keywords::use(tLimit);
+		});
+	}
+
+	bool JobsDB::RenewLease(const std::string &JobId, const std::string &OwnerInstance,
+							std::uint64_t LeaseGeneration, std::uint64_t LeaseDurationSec,
+							bool &Renewed) {
+		Poco::Int64 tLease = static_cast<Poco::Int64>(LeaseDurationSec);
+		std::string tId = JobId, tOwner = OwnerInstance;
+		Poco::Int64 tGen = static_cast<Poco::Int64>(LeaseGeneration);
+		return ExecJobUpdate(Type_, Pool_, Logger_, &Renewed, [&](auto &Stmt, auto &ReturnedId) {
+			std::string Sql =
+				"UPDATE jobs "
+				"SET lease_expires_at = NOW() + (CAST(? AS bigint) * INTERVAL '1 second') "
+				"WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
+				"AND status = 'running' AND lease_expires_at >= NOW() RETURNING id";
+			Stmt << ConvertParams(Sql), Poco::Data::Keywords::into(ReturnedId),
+				Poco::Data::Keywords::use(tLease), Poco::Data::Keywords::use(tId),
+				Poco::Data::Keywords::use(tOwner), Poco::Data::Keywords::use(tGen);
+		});
+	}
+
+	bool JobsDB::UpdateDeviceStatus(const std::string &JobId, const std::string &OwnerInstance,
+									std::uint64_t LeaseGeneration,
+									const std::string &SerialNumber,
+									const std::string &NewDeviceStatus,
+									std::uint64_t LeaseDurationSec, bool &OwnershipValid) {
+		std::string tSnCond = SerialNumber, tSnPath = SerialNumber, tDevStatus = NewDeviceStatus,
+					tId = JobId, tOwner = OwnerInstance;
+		Poco::Int64 tLease = static_cast<Poco::Int64>(LeaseDurationSec);
+		Poco::Int64 tGen = static_cast<Poco::Int64>(LeaseGeneration);
+		return ExecJobUpdate(
+			Type_, Pool_, Logger_, &OwnershipValid, [&](auto &Stmt, auto &ReturnedId) {
+				std::string Sql =
+					"UPDATE jobs "
+					"SET devices = CASE WHEN devices ->> CAST(? AS text) = 'pending' "
+					"THEN jsonb_set(devices, ARRAY[CAST(? AS text)], to_jsonb(CAST(? AS text)), "
+					"false) ELSE devices END, "
+					"lease_expires_at = NOW() + (CAST(? AS bigint) * INTERVAL '1 second') "
+					"WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
+					"AND status = 'running' AND lease_expires_at >= NOW() RETURNING id";
+				Stmt << ConvertParams(Sql), Poco::Data::Keywords::into(ReturnedId),
+					Poco::Data::Keywords::use(tSnCond), Poco::Data::Keywords::use(tSnPath),
+					Poco::Data::Keywords::use(tDevStatus), Poco::Data::Keywords::use(tLease),
+					Poco::Data::Keywords::use(tId), Poco::Data::Keywords::use(tOwner),
+					Poco::Data::Keywords::use(tGen);
+			});
+	}
+
+	bool JobsDB::CompleteJobIfNoPendingDevices(const std::string &JobId,
+											   const std::string &OwnerInstance,
+											   std::uint64_t LeaseGeneration, bool &Completed) {
+		std::string tId = JobId, tOwner = OwnerInstance;
+		Poco::Int64 tGen = static_cast<Poco::Int64>(LeaseGeneration);
+		return ExecJobUpdate(
+			Type_, Pool_, Logger_, &Completed, [&](auto &Stmt, auto &ReturnedId) {
+				std::string Sql =
+					"UPDATE jobs "
+					"SET status = 'completed', completed_at = NOW() "
+					"WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
+					"AND status = 'running' AND lease_expires_at >= NOW() "
+					"AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(devices) kv WHERE kv.value = "
+					"'pending') RETURNING id";
+				Stmt << ConvertParams(Sql), Poco::Data::Keywords::into(ReturnedId),
+					Poco::Data::Keywords::use(tId), Poco::Data::Keywords::use(tOwner),
+					Poco::Data::Keywords::use(tGen);
+			});
+	}
+
+	bool JobsDB::FailJob(const std::string &JobId, const std::string &OwnerInstance, std::uint64_t LeaseGeneration) {
+		std::string tId = JobId, tOwner = OwnerInstance;
+		Poco::Int64 tGen = static_cast<Poco::Int64>(LeaseGeneration);
+		return ExecJobUpdate(Type_, Pool_, Logger_, nullptr, [&](auto &Stmt, auto &) {
+			std::string Sql =
+				"UPDATE jobs "
+				"SET status = 'failed', completed_at = NOW() "
+				"WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
+				"AND status = 'running' AND lease_expires_at >= NOW()";
+			Stmt << ConvertParams(Sql), Poco::Data::Keywords::use(tId),
+				Poco::Data::Keywords::use(tOwner), Poco::Data::Keywords::use(tGen);
+		});
+	}
+
+	bool JobsDB::FailJobsWithExhaustedAttempts(std::vector<DurableJobRecord> &FailedJobs) {
+		return RunJobQuery(Type_, Pool_, Logger_, FailedJobs, [&](auto &S, auto &R) {
+			S << ("UPDATE jobs "
+				  "SET status = 'failed', completed_at = NOW() "
+				  "WHERE status = 'running' AND lease_expires_at < NOW() "
+				  "AND attempt_count >= max_attempts RETURNING " + std::string(kSelectCols)),
+				Poco::Data::Keywords::into(R);
+		});
+	}
+
+} // namespace OpenWifi

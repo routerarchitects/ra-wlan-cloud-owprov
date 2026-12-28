@@ -11,14 +11,13 @@
 
 #include "RESTAPI_venue_handler.h"
 
+#include "JobController.h"
 #include "RESTAPI/RESTAPI_db_helpers.h"
 #include "RESTObjects/RESTAPI_ProvObjects.h"
 #include "StorageService.h"
-#include "Tasks/VenueConfigUpdater.h"
-#include "Tasks/VenueRebooter.h"
-#include "Tasks/VenueUpgrade.h"
 #include "framework/CIDR.h"
 #include "framework/MicroServiceFuncs.h"
+#include "sdks/SDK_fms.h"
 
 #include "Kafka_ProvUpdater.h"
 
@@ -387,19 +386,39 @@ namespace OpenWifi {
 			return ReturnObject(Answer);
 		}
 
-		if (GetBoolParameter("updateAllDevices")) {
+		auto EnqueueVenueJob = [&](const std::string &JobType,
+								   const std::optional<std::string> &Revision) {
 			ProvObjects::SerialNumberList SNL;
-            StorageService()->InventoryDB().GetDevicesForVenue(UUID, SNL.serialNumbers);
-
+			if (!StorageService()->InventoryDB().GetDevicesForVenue(UUID, SNL.serialNumbers)) {
+				return InternalError(RESTAPI::Errors::InternalError);
+			}
+			const auto JobId = MicroServiceCreateUUID();
+			const std::string RequestedBy =
+				UserInfo_.userinfo.email.empty() ? UserInfo_.userinfo.id : UserInfo_.userinfo.email;
+			DurableJobRecord CreatedJob;
+			const auto Status = StorageService()->JobsDB().CreateVenueJob(
+				JobId, JobType, UUID, Revision, RequestedBy, SNL.serialNumbers,
+				MicroServiceRuntimeInstanceId(), JobController::LeaseDurationSeconds(),
+				JobController::MaxAttempts(), CreatedJob);
+			if (Status == CreateJobStatus::Conflict) {
+				return Conflict(RESTAPI::Errors::VenueJobAlreadyRunning);
+			}
+			if (Status != CreateJobStatus::Created) {
+				return InternalError(RESTAPI::Errors::RecordNotCreated);
+			}
+			if (!JobController()->ScheduleJob(CreatedJob)) {
+				StorageService()->JobsDB().FailJob(CreatedJob.id, CreatedJob.owner_instance,
+												   CreatedJob.lease_generation);
+				return InternalError(RESTAPI::Errors::RecordNotCreated);
+			}
 			Poco::JSON::Object Answer;
-			auto JobId = MicroServiceCreateUUID();
-			Types::StringVec Parameters{UUID};
-			auto NewJob = new VenueConfigUpdater(JobId, "VenueConfigurationUpdater", Parameters, 0,
-												 UserInfo_.userinfo, Logger());
-			JobController()->AddJob(dynamic_cast<Job *>(NewJob));
 			SNL.to_json(Answer);
 			Answer.set("jobId", JobId);
 			return ReturnObject(Answer);
+		};
+
+		if (GetBoolParameter("updateAllDevices")) {
+			return EnqueueVenueJob("venue_config_update", std::nullopt);
 		}
 
 		if (GetBoolParameter("upgradeAllDevices")) {
@@ -480,35 +499,11 @@ namespace OpenWifi {
 			if (Revision.empty()) {
 				return BadRequest(RESTAPI::Errors::MissingOrInvalidParameters);
 			}
-
-            ProvObjects::SerialNumberList SNL;
-            StorageService()->InventoryDB().GetDevicesForVenue(UUID, SNL.serialNumbers);
-
-			Poco::JSON::Object Answer;
-			auto JobId = MicroServiceCreateUUID();
-			Types::StringVec Parameters{UUID, Revision};
-			auto NewJob = new VenueUpgrade(JobId, "VenueFirmwareUpgrade", Parameters, 0,
-										   UserInfo_.userinfo, Logger());
-			JobController()->AddJob(dynamic_cast<Job *>(NewJob));
-			SNL.to_json(Answer);
-			Answer.set("jobId", JobId);
-			return ReturnObject(Answer);
+			return EnqueueVenueJob("venue_upgrade", Revision);
 		}
 
 		if (GetBoolParameter("rebootAllDevices")) {
-			ProvObjects::SerialNumberList SNL;
-            StorageService()->InventoryDB().GetDevicesForVenue(UUID, SNL.serialNumbers);
-
-			Poco::JSON::Object Answer;
-			auto JobId = MicroServiceCreateUUID();
-			Types::StringVec Parameters{UUID};
-			;
-			auto NewJob = new VenueRebooter(JobId, "VenueRebooter", Parameters, 0,
-											UserInfo_.userinfo, Logger());
-			JobController()->AddJob(dynamic_cast<Job *>(NewJob));
-			SNL.to_json(Answer);
-			Answer.set("jobId", JobId);
-			return ReturnObject(Answer);
+			return EnqueueVenueJob("venue_reboot", std::nullopt);
 		}
 
 		const auto &RawObject = ParsedBody_;
