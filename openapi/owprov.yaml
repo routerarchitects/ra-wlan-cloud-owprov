@@ -2932,6 +2932,20 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          description: >
+            Another venue bulk operation is already running for the requested venue.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ErrorCode:
+                    type: integer
+                  ErrorDescription:
+                    type: string
+                  ErrorDetails:
+                    type: string
     delete:
       tags:
         - Venues

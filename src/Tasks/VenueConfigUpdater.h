@@ -143,7 +143,9 @@ namespace OpenWifi {
 					});
 				N.content.details = fmt::format("Job {} Completed: {} updated, {} failed to update, {} bad configurations. ", JobId(), Updated, Failed, BadConfigs);
 				if (FinalizeDurableJob()) {
-					ProvWebSocketNotifications::VenueConfigUpdateCompletion(RequestedBy(), N);
+					if (LeaseGeneration() == 1) {
+						ProvWebSocketNotifications::VenueConfigUpdateCompletion(RequestedBy(), N);
+					}
 					poco_information(Logger(), N.content.details);
 				}
 			}

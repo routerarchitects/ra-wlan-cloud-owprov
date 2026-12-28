@@ -566,6 +566,18 @@ namespace {
 		CheckLookupFailure<RESTAPI_inventory_handler>("inventory", "/api/v1/inventory/", "serialnumber",
 													  device.serialNumber, "aabb00000002");
 
+		{
+			auto session = StorageService()->Pool().get();
+			session << "ALTER TABLE inventory RENAME TO unavailable", Poco::Data::Keywords::now;
+			const auto status = InvokeHandler<RESTAPI_venue_handler>(
+				Poco::Net::HTTPRequest::HTTP_PUT,
+				"/api/v1/venue/" + venue.info.id + "?rebootAllDevices=true",
+				{{"uuid", venue.info.id}}, "{}");
+			session << "ALTER TABLE unavailable RENAME TO inventory", Poco::Data::Keywords::now;
+			Check(status == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR,
+				  "Venue bulk operation must return 500 when device enumeration fails");
+		}
+
 		StorageService()->Pool().shutdown();
 		using Status = Poco::Net::HTTPResponse;
 		Check(InvokeHandler<RESTAPI_entity_handler>("GET", "/api/v1/entity/" + missing,

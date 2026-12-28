@@ -70,7 +70,9 @@ namespace OpenWifi {
 					fmt::format("Job {} Completed: {} rebooted, {} failed to reboot.", JobId(),
 								rebooted_, failed_);
 				if (FinalizeDurableJob()) {
-					ProvWebSocketNotifications::VenueRebootCompletion(RequestedBy(), N);
+					if (LeaseGeneration() == 1) {
+						ProvWebSocketNotifications::VenueRebootCompletion(RequestedBy(), N);
+					}
 					poco_information(Logger(), N.content.details);
 				}
 			}

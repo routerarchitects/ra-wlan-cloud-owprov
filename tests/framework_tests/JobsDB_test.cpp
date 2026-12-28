@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "Poco/AutoPtr.h"
@@ -98,21 +99,45 @@ int main() {
 		return 77;
 	}
 
-	const std::string ConnStr =
+	const std::string DbName = GetEnvOr("PGDATABASE", "owprov_test");
+	if (DbName != "owprov_test") {
+		std::cerr << "[JobsDB_test] Refusing destructive tests against unexpected database '"
+				  << DbName << "'; set PGDATABASE=owprov_test." << std::endl;
+		return 1;
+	}
+
+	const std::string BaseConnStr =
 		"host=" + Host + " user=" + GetEnvOr("PGUSER", "postgres") +
 		" password=" + GetEnvOr("PGPASSWORD", "postgres") +
-		" dbname=" + GetEnvOr("PGDATABASE", "owprov_test") +
+		" dbname=" + DbName +
 		" port=" + GetEnvOr("PGPORT", "5432") + " connect_timeout=5";
 
 	Poco::Data::PostgreSQL::Connector::registerConnector();
-	Poco::Data::SessionPool Pool("PostgreSQL", ConnStr, 4, 32, 60);
+	const std::string TestSchema = "jobs_db_test_" + std::to_string(getpid());
+	{
+		Poco::Data::Session AdminSession("PostgreSQL", BaseConnStr);
+		AdminSession << "CREATE SCHEMA IF NOT EXISTS " + TestSchema, Poco::Data::Keywords::now;
+	}
+	struct SchemaCleanup {
+		std::string Conn;
+		std::string Schema;
+		~SchemaCleanup() {
+			try {
+				Poco::Data::Session S("PostgreSQL", Conn);
+				S << "DROP SCHEMA IF EXISTS " + Schema + " CASCADE", Poco::Data::Keywords::now;
+			} catch (...) {
+			}
+		}
+	} CleanupGuard{BaseConnStr, TestSchema};
+
+	Poco::Data::SessionPool Pool(
+		"PostgreSQL", BaseConnStr + " options=-csearch_path=" + TestSchema, 4, 32, 60);
 
 	auto ExecRaw = [&](const std::string &Sql) {
 		Poco::Data::Session S = Pool.get();
 		S << Sql, Poco::Data::Keywords::now;
 	};
 
-	ExecRaw("DROP TABLE IF EXISTS jobs");
 	OpenWifi::JobsDB Db(OpenWifi::DBType::pgsql, Pool, Logger);
 	TEST_ASSERT(Db.Create(), "PostgreSQL JobsDB::Create must succeed");
 	TEST_ASSERT(Db.Create(), "PostgreSQL JobsDB::Create must be idempotent");
@@ -274,6 +299,126 @@ int main() {
 		TEST_ASSERT(Db.FailJobsWithExhaustedAttempts(Exhausted) && Exhausted.size() == 1 &&
 						Exhausted[0].id == "job-failover",
 					"Exhausted job must transition to failed");
+		// 3a. Concurrent device progress updates + completion
+		{
+			OpenWifi::DurableJobRecord ConcRec;
+			std::vector<std::string> Devices;
+			for (int i = 0; i < 8; ++i)
+				Devices.push_back("dev-" + std::to_string(i));
+			TEST_ASSERT(Db.CreateVenueJob("job-conc-devices", "venue_config_update", "venue-conc",
+										  std::nullopt, "usr-1", Devices, "pod-conc", 180, 3,
+										  ConcRec) == OpenWifi::CreateJobStatus::Created,
+						"CreateVenueJob for concurrent device updates must succeed");
+
+			std::atomic<bool> ConcGate{false};
+			std::atomic<int> UpdatedOk{0};
+			std::vector<std::future<void>> DevFutures;
+			for (int i = 0; i < 8; ++i) {
+				DevFutures.push_back(std::async(std::launch::async, [&, i]() {
+					while (!ConcGate.load())
+						std::this_thread::yield();
+					bool Valid = false;
+					const char *State = (i % 2 == 0) ? "succeeded" : "failed";
+					if (Db.UpdateDeviceStatus("job-conc-devices", "pod-conc", 1,
+											  "dev-" + std::to_string(i), State, 180, Valid) &&
+						Valid) {
+						UpdatedOk++;
+					}
+				}));
+			}
+			ConcGate.store(true);
+			for (auto &F : DevFutures)
+				F.get();
+			TEST_ASSERT(UpdatedOk.load() == 8,
+						"All 8 concurrent device updates on same job must succeed");
+			bool Done = false;
+			TEST_ASSERT(Db.CompleteJobIfNoPendingDevices("job-conc-devices", "pod-conc", 1, Done) &&
+							Done,
+						"Job must complete once all concurrent device updates finish");
+			std::vector<OpenWifi::JobStatusSummary> Summary;
+			TEST_ASSERT(Db.GetJobsStatusForUser("usr-1", {"job-conc-devices"}, Summary) &&
+							Summary.size() == 1 && Summary[0].status == "completed" &&
+							Summary[0].succeeded_count == 4 && Summary[0].failed_count == 4 &&
+							Summary[0].pending_count == 0,
+						"All 8 concurrent device outcomes must be preserved without overwriting");
+		}
+
+		// 3b. Successful lease renewal prevents reclaim
+		{
+			OpenWifi::DurableJobRecord LeaseRec;
+			TEST_ASSERT(Db.CreateVenueJob("job-renew-ok", "venue_reboot", "venue-renew",
+										  std::nullopt, "usr-1", {"sn-1"}, "pod-renew", 5, 3,
+										  LeaseRec) == OpenWifi::CreateJobStatus::Created,
+						"CreateVenueJob for lease renewal must succeed");
+			const auto OrigExpires = [&]() {
+				std::int64_t Val = 0;
+				Poco::Data::Session S = Pool.get();
+				S << "SELECT lease_expires_at FROM jobs WHERE id = 'job-renew-ok'",
+					Poco::Data::Keywords::into(Val), Poco::Data::Keywords::now;
+				return Val;
+			}();
+			bool Renewed = false;
+			TEST_ASSERT(Db.RenewLease("job-renew-ok", "pod-renew", 1, 180, Renewed) && Renewed,
+						"RenewLease for valid owner and unexpired lease must succeed");
+			std::int64_t NewExpires = 0;
+			{
+				Poco::Data::Session S = Pool.get();
+				S << "SELECT lease_expires_at FROM jobs WHERE id = 'job-renew-ok'",
+					Poco::Data::Keywords::into(NewExpires), Poco::Data::Keywords::now;
+			}
+			TEST_ASSERT(NewExpires > OrigExpires,
+						"RenewLease with longer duration must increase lease_expires_at");
+			std::vector<OpenWifi::DurableJobRecord> Reclaimed;
+			TEST_ASSERT(Db.ClaimExpiredJobs("pod-thief", 180, 4, Reclaimed) && Reclaimed.empty(),
+						"Another replica must not claim a renewed job");
+			TEST_ASSERT(Db.FailJob("job-renew-ok", "pod-renew", 1), "Cleanup FailJob must succeed");
+		}
+
+		// 3c. Recovery after earlier successes & failures preserves full counts for sync
+		{
+			OpenWifi::DurableJobRecord Rec2;
+			TEST_ASSERT(Db.CreateVenueJob("job-rec-mixed", "venue_reboot", "venue-rec-mixed",
+										  std::nullopt, "usr-1", {"sn-1", "sn-2", "sn-3"},
+										  "pod-dead", 180, 3, Rec2) ==
+							OpenWifi::CreateJobStatus::Created,
+						"CreateVenueJob for mixed recovery must succeed");
+			bool Valid = false;
+			TEST_ASSERT(Db.UpdateDeviceStatus("job-rec-mixed", "pod-dead", 1, "sn-1", "succeeded",
+											  180, Valid) &&
+							Valid,
+						"sn-1 initial success must persist");
+			TEST_ASSERT(Db.UpdateDeviceStatus("job-rec-mixed", "pod-dead", 1, "sn-2", "failed",
+											  180, Valid) &&
+							Valid,
+						"sn-2 initial failure must persist");
+			ExecRaw("UPDATE jobs SET lease_expires_at = lease_expires_at - 1000 WHERE id = "
+					"'job-rec-mixed'");
+
+			std::vector<OpenWifi::DurableJobRecord> Reclaimed;
+			TEST_ASSERT(Db.ClaimExpiredJobs("pod-recover", 180, 4, Reclaimed) &&
+							Reclaimed.size() == 1,
+						"Recovering instance must claim expired mixed job");
+			TEST_ASSERT(Reclaimed[0].lease_generation > 1,
+						"Recovered job must have lease_generation > 1 (suppresses attempt-local notification)");
+			TEST_ASSERT(Reclaimed[0].PendingDevices() == std::vector<std::string>{"sn-3"},
+						"Recovered job must execute only pending device sn-3");
+			TEST_ASSERT(Db.UpdateDeviceStatus("job-rec-mixed", "pod-recover",
+											  Reclaimed[0].lease_generation, "sn-3", "succeeded",
+											  180, Valid) &&
+							Valid,
+						"Recovered owner must persist sn-3 succeeded");
+			bool Done = false;
+			TEST_ASSERT(Db.CompleteJobIfNoPendingDevices("job-rec-mixed", "pod-recover",
+														 Reclaimed[0].lease_generation, Done) &&
+							Done,
+						"Recovered job must complete");
+			std::vector<OpenWifi::JobStatusSummary> Summary;
+			TEST_ASSERT(Db.GetJobsStatusForUser("usr-1", {"job-rec-mixed"}, Summary) &&
+							Summary.size() == 1 && Summary[0].status == "completed" &&
+							Summary[0].succeeded_count == 2 && Summary[0].failed_count == 1 &&
+							Summary[0].pending_count == 0,
+						"Durable sync status after recovery must include earlier successes and failures");
+		}
 	}
 
 	// 4. Batched user-scoped status query (isolation + >200 IDs)
@@ -324,7 +469,6 @@ int main() {
 					"GetJobsStatusForUser must return all 205 matching jobs without 200-ID cap");
 	}
 
-	ExecRaw("DROP TABLE IF EXISTS jobs");
 	std::cout << "[JobsDB_test] All SQLite rejection and PostgreSQL durability tests passed."
 			  << std::endl;
 	return 0;

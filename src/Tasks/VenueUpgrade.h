@@ -126,7 +126,9 @@ namespace OpenWifi {
 					"Job {} Completed: {} upgraded, {} not connected, {} skipped, {} no firmware, {} pending.",
 					JobId(), upgraded_, not_connected_, skipped_, no_firmware_, pending_);
 				if (FinalizeDurableJob()) {
-					ProvWebSocketNotifications::VenueFWUpgradeCompletion(RequestedBy(), N);
+					if (LeaseGeneration() == 1) {
+						ProvWebSocketNotifications::VenueFWUpgradeCompletion(RequestedBy(), N);
+					}
 					poco_information(Logger(), N.content.details);
 				}
 			}
