@@ -26,6 +26,8 @@ namespace OpenWifi {
 			"id, type, venue_id, COALESCE(revision, ''), requested_by, status, owner_instance, "
 			"CAST(lease_generation AS bigint), CAST(attempt_count AS int), CAST(max_attempts AS int), devices::text";
 
+		constexpr const char *kNowEpoch = "FLOOR(EXTRACT(EPOCH FROM NOW()))::bigint";
+
 		bool ParseDevices(const std::string &JobId, const std::string &RawJson, Poco::Logger &Logger, std::map<std::string, std::string> &Devices) {
 			Devices.clear();
 			auto Reject = [&](const std::string &Reason) {
@@ -46,7 +48,7 @@ namespace OpenWifi {
 					if (Key.empty() || !Val.isString())
 						return Reject("malformed entry");
 					const auto State = Val.convert<std::string>();
-					if (State != "pending" && State != "processed" && State != "failed")
+					if (State != "pending" && State != "succeeded" && State != "failed")
 						return Reject(fmt::format("invalid state '{}' for '{}'", State, Key));
 					Devices.emplace(Key, State);
 				}
@@ -133,14 +135,15 @@ namespace OpenWifi {
 			return false;
 		try {
 			Poco::Data::Session Session = Pool_.get();
-			Session << "CREATE TABLE IF NOT EXISTS jobs "
-					   "(id TEXT PRIMARY KEY, type TEXT NOT NULL, venue_id TEXT NOT NULL, "
-					   "revision TEXT NULL, requested_by TEXT NOT NULL, status TEXT NOT NULL, "
-					   "owner_instance TEXT NOT NULL, lease_generation BIGINT NOT NULL, "
-					   "lease_expires_at TIMESTAMPTZ NOT NULL, attempt_count INTEGER NOT NULL, "
-					   "max_attempts INTEGER NOT NULL, devices JSONB NOT NULL, "
-					   "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), completed_at TIMESTAMPTZ NULL)",
+			Session << std::string("CREATE TABLE IF NOT EXISTS jobs "
+								   "(id TEXT PRIMARY KEY, type TEXT NOT NULL, venue_id TEXT NOT NULL, "
+								   "revision TEXT NULL, requested_by TEXT NOT NULL, status TEXT NOT NULL, "
+								   "owner_instance TEXT NOT NULL, lease_generation BIGINT NOT NULL, "
+								   "lease_expires_at BIGINT NOT NULL, attempt_count INTEGER NOT NULL, "
+								   "max_attempts INTEGER NOT NULL, devices JSONB NOT NULL, "
+								   "created_at BIGINT NOT NULL DEFAULT ") + kNowEpoch + ", completed_at BIGINT NULL)",
 				Poco::Data::Keywords::now;
+
 			Session << "CREATE INDEX IF NOT EXISTS jobs_status_lease_idx ON jobs (status, lease_expires_at)",
 				Poco::Data::Keywords::now;
 			Session << "CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_running_per_venue_idx ON jobs (venue_id) WHERE status = 'running'",
@@ -184,8 +187,9 @@ namespace OpenWifi {
 					"lease_generation, lease_expires_at, attempt_count, max_attempts, devices, "
 					"created_at, completed_at) VALUES (?, ?, ?, " +
 					std::string(Revision.has_value() ? "?" : "NULL") +
-					", ?, 'running', ?, 1, NOW() + (CAST(? AS bigint) * INTERVAL '1 second'), "
-					"1, ?, CAST(? AS jsonb), NOW(), NULL)";
+					", ?, 'running', ?, 1, " + std::string(kNowEpoch) +
+					" + CAST(? AS bigint), 1, ?, CAST(? AS jsonb), " +
+					std::string(kNowEpoch) + ", NULL)";
 				Stmt << ConvertParams(Sql), Poco::Data::Keywords::use(tId),
 					Poco::Data::Keywords::use(tType), Poco::Data::Keywords::use(tVenue);
 				if (Revision.has_value())
@@ -229,16 +233,19 @@ namespace OpenWifi {
 		int tLimit = static_cast<int>(Limit);
 		return RunJobQuery(Type_, Pool_, Logger_, ClaimedJobs, [&](auto &S, auto &R) {
 			S << ConvertParams(
-					 "UPDATE jobs "
-					 "SET owner_instance = ?, lease_generation = lease_generation + 1, "
-					 "attempt_count = attempt_count + 1, "
-					 "lease_expires_at = NOW() + (CAST(? AS bigint) * INTERVAL '1 second') "
+					 std::string("UPDATE jobs "
+								 "SET owner_instance = ?, lease_generation = lease_generation + 1, "
+								 "attempt_count = attempt_count + 1, "
+								 "lease_expires_at = ") +
+					 kNowEpoch +
+					 " + CAST(? AS bigint) "
 					 "WHERE id IN (SELECT id FROM jobs "
-					 "WHERE status = 'running' AND lease_expires_at < NOW() "
-					 "AND attempt_count < max_attempts ORDER BY created_at LIMIT CAST(? AS int) "
+					 "WHERE status = 'running' AND lease_expires_at < " +
+					 kNowEpoch +
+					 " AND attempt_count < max_attempts ORDER BY created_at LIMIT CAST(? AS int) "
 					 "FOR UPDATE SKIP LOCKED) "
-					 "AND status = 'running' AND lease_expires_at < NOW() "
-					 "AND attempt_count < max_attempts RETURNING " +
+					 "AND status = 'running' AND lease_expires_at < " +
+					 kNowEpoch + " AND attempt_count < max_attempts RETURNING " +
 					 std::string(kSelectCols)),
 				Poco::Data::Keywords::into(R), Poco::Data::Keywords::use(tOwner),
 				Poco::Data::Keywords::use(tLease), Poco::Data::Keywords::use(tLimit);
@@ -253,10 +260,10 @@ namespace OpenWifi {
 		Poco::Int64 tGen = static_cast<Poco::Int64>(LeaseGeneration);
 		return ExecJobUpdate(Type_, Pool_, Logger_, &Renewed, [&](auto &Stmt, auto &ReturnedId) {
 			std::string Sql =
-				"UPDATE jobs "
-				"SET lease_expires_at = NOW() + (CAST(? AS bigint) * INTERVAL '1 second') "
+				std::string("UPDATE jobs SET lease_expires_at = ") + kNowEpoch +
+				" + CAST(? AS bigint) "
 				"WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
-				"AND status = 'running' AND lease_expires_at >= NOW() RETURNING id";
+				"AND status = 'running' AND lease_expires_at >= " + kNowEpoch + " RETURNING id";
 			Stmt << ConvertParams(Sql), Poco::Data::Keywords::into(ReturnedId),
 				Poco::Data::Keywords::use(tLease), Poco::Data::Keywords::use(tId),
 				Poco::Data::Keywords::use(tOwner), Poco::Data::Keywords::use(tGen);
@@ -279,9 +286,12 @@ namespace OpenWifi {
 					"SET devices = CASE WHEN devices ->> CAST(? AS text) = 'pending' "
 					"THEN jsonb_set(devices, ARRAY[CAST(? AS text)], to_jsonb(CAST(? AS text)), "
 					"false) ELSE devices END, "
-					"lease_expires_at = NOW() + (CAST(? AS bigint) * INTERVAL '1 second') "
+					"lease_expires_at = " +
+					std::string(kNowEpoch) +
+					" + CAST(? AS bigint) "
 					"WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
-					"AND status = 'running' AND lease_expires_at >= NOW() RETURNING id";
+					"AND status = 'running' AND lease_expires_at >= " +
+					kNowEpoch + " RETURNING id";
 				Stmt << ConvertParams(Sql), Poco::Data::Keywords::into(ReturnedId),
 					Poco::Data::Keywords::use(tSnCond), Poco::Data::Keywords::use(tSnPath),
 					Poco::Data::Keywords::use(tDevStatus), Poco::Data::Keywords::use(tLease),
@@ -298,11 +308,12 @@ namespace OpenWifi {
 		return ExecJobUpdate(
 			Type_, Pool_, Logger_, &Completed, [&](auto &Stmt, auto &ReturnedId) {
 				std::string Sql =
-					"UPDATE jobs "
-					"SET status = 'completed', completed_at = NOW() "
-					"WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
-					"AND status = 'running' AND lease_expires_at >= NOW() "
-					"AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(devices) kv WHERE kv.value = "
+					"UPDATE jobs SET status = 'completed', completed_at = " +
+					std::string(kNowEpoch) +
+					" WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
+					"AND status = 'running' AND lease_expires_at >= " +
+					kNowEpoch +
+					" AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(devices) kv WHERE kv.value = "
 					"'pending') RETURNING id";
 				Stmt << ConvertParams(Sql), Poco::Data::Keywords::into(ReturnedId),
 					Poco::Data::Keywords::use(tId), Poco::Data::Keywords::use(tOwner),
@@ -315,10 +326,10 @@ namespace OpenWifi {
 		Poco::Int64 tGen = static_cast<Poco::Int64>(LeaseGeneration);
 		return ExecJobUpdate(Type_, Pool_, Logger_, nullptr, [&](auto &Stmt, auto &) {
 			std::string Sql =
-				"UPDATE jobs "
-				"SET status = 'failed', completed_at = NOW() "
-				"WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
-				"AND status = 'running' AND lease_expires_at >= NOW()";
+				"UPDATE jobs SET status = 'failed', completed_at = " + std::string(kNowEpoch) +
+				" WHERE id = ? AND owner_instance = ? AND lease_generation = CAST(? AS bigint) "
+				"AND status = 'running' AND lease_expires_at >= " +
+				std::string(kNowEpoch);
 			Stmt << ConvertParams(Sql), Poco::Data::Keywords::use(tId),
 				Poco::Data::Keywords::use(tOwner), Poco::Data::Keywords::use(tGen);
 		});
@@ -326,10 +337,9 @@ namespace OpenWifi {
 
 	bool JobsDB::FailJobsWithExhaustedAttempts(std::vector<DurableJobRecord> &FailedJobs) {
 		return RunJobQuery(Type_, Pool_, Logger_, FailedJobs, [&](auto &S, auto &R) {
-			S << ("UPDATE jobs "
-				  "SET status = 'failed', completed_at = NOW() "
-				  "WHERE status = 'running' AND lease_expires_at < NOW() "
-				  "AND attempt_count >= max_attempts RETURNING " + std::string(kSelectCols)),
+			S << (std::string("UPDATE jobs SET status = 'failed', completed_at = ") + kNowEpoch +
+				  " WHERE status = 'running' AND lease_expires_at < " + kNowEpoch +
+				  " AND attempt_count >= max_attempts RETURNING " + std::string(kSelectCols)),
 				Poco::Data::Keywords::into(R);
 		});
 	}

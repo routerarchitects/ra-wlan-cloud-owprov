@@ -76,7 +76,7 @@ namespace OpenWifi {
 		const auto LeaseSec = JobController::LeaseDurationSeconds();
 		const auto BeforeCall = std::chrono::steady_clock::now();
 		bool OwnershipValid = false;
-		if (!StorageService()->JobsDB().UpdateDeviceStatus(record_.id, record_.owner_instance, record_.lease_generation, SerialNumber, Success ? "processed" : "failed", LeaseSec, OwnershipValid) || !OwnershipValid) {
+		if (!StorageService()->JobsDB().UpdateDeviceStatus(record_.id, record_.owner_instance, record_.lease_generation, SerialNumber, Success ? "succeeded" : "failed", LeaseSec, OwnershipValid) || !OwnershipValid) {
 			MarkOwnershipLost();
 			return false;
 		}
