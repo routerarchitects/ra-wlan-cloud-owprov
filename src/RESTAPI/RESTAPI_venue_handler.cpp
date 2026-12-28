@@ -392,9 +392,11 @@ namespace OpenWifi {
 			if (!StorageService()->InventoryDB().GetDevicesForVenue(UUID, SNL.serialNumbers)) {
 				return InternalError(RESTAPI::Errors::InternalError);
 			}
+			if (UserInfo_.userinfo.id.empty()) {
+				return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
+			}
 			const auto JobId = MicroServiceCreateUUID();
-			const std::string RequestedBy =
-				UserInfo_.userinfo.email.empty() ? UserInfo_.userinfo.id : UserInfo_.userinfo.email;
+			const std::string &RequestedBy = UserInfo_.userinfo.id;
 			DurableJobRecord CreatedJob;
 			const auto Status = StorageService()->JobsDB().CreateVenueJob(
 				JobId, JobType, UUID, Revision, RequestedBy, SNL.serialNumbers,

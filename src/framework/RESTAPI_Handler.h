@@ -121,7 +121,7 @@ namespace OpenWifi {
 					AuthorizationReadErrors_ = ORM::ReadErrors::Propagate;
 				}
 				std::string Reason;
-				if (!RoleIsAuthorized(RequestIn.getURI(), Request->getMethod(), Reason)) {
+				if (AlwaysAuthorize_ && !RoleIsAuthorized(RequestIn.getURI(), Request->getMethod(), Reason)) {
 					// AuthorizeSubscriberRequest may have already sent a 404 (uniform masking).
 					// Only send 403 if no response has been committed yet.
 					if (!Response->sent()) {

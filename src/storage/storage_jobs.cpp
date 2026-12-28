@@ -6,9 +6,11 @@
 #include "storage/storage_jobs.h"
 
 #include <sstream>
+#include <unordered_set>
 
 #include "Poco/Data/Session.h"
 #include "Poco/Data/Statement.h"
+#include "Poco/JSON/Array.h"
 #include "Poco/JSON/Object.h"
 #include "Poco/JSON/Parser.h"
 #include "Poco/Tuple.h"
@@ -77,24 +79,32 @@ namespace OpenWifi {
 			return J;
 		}
 
-		template <typename Fn>
-		bool RunJobQuery(OpenWifi::DBType Type, Poco::Data::SessionPool &Pool, Poco::Logger &Logger, std::vector<DurableJobRecord> &Out, Fn BuildStmt) {
+		template <typename TupleT, typename OutT, typename MapFn, typename BuildFn>
+		bool RunSelectQuery(OpenWifi::DBType Type, Poco::Data::SessionPool &Pool, Poco::Logger &Logger, std::vector<OutT> &Out, MapFn MapRow, BuildFn BuildStmt) {
 			Out.clear();
 			if (Type != OpenWifi::DBType::pgsql)
 				return false;
 			try {
 				Poco::Data::Session Session = Pool.get();
 				Poco::Data::Statement Stmt(Session);
-				std::vector<JobRowTuple> Rows;
+				std::vector<TupleT> Rows;
 				BuildStmt(Stmt, Rows);
 				Stmt.execute();
+				Out.reserve(Rows.size());
 				for (const auto &R : Rows)
-					Out.push_back(RowToRecord(R, Logger));
+					Out.push_back(MapRow(R));
 				return true;
 			} catch (const Poco::Exception &E) {
 				Logger.log(E);
 			}
 			return false;
+		}
+
+		template <typename Fn>
+		bool RunJobQuery(OpenWifi::DBType Type, Poco::Data::SessionPool &Pool, Poco::Logger &Logger, std::vector<DurableJobRecord> &Out, Fn BuildStmt) {
+			return RunSelectQuery<JobRowTuple>(
+				Type, Pool, Logger, Out,
+				[&](const JobRowTuple &R) { return RowToRecord(R, Logger); }, BuildStmt);
 		}
 
 		template <typename Fn>
@@ -342,6 +352,47 @@ namespace OpenWifi {
 				  " AND attempt_count >= max_attempts RETURNING " + std::string(kSelectCols)),
 				Poco::Data::Keywords::into(R);
 		});
+	}
+
+	bool JobsDB::GetJobsStatusForUser(const std::string &UserId, const std::vector<std::string> &JobIds, std::vector<JobStatusSummary> &Out) {
+		Out.clear();
+		if (UserId.empty())
+			return false;
+		Poco::JSON::Array IdsArray;
+		std::unordered_set<std::string> Seen;
+		for (const auto &Id : JobIds) {
+			if (!Id.empty() && Seen.insert(Id).second)
+				IdsArray.add(Id);
+		}
+		if (Seen.empty())
+			return Type_ == OpenWifi::DBType::pgsql;
+
+		std::ostringstream OS;
+		IdsArray.stringify(OS);
+		std::string tUserId = UserId;
+		std::string tJobIdsJson = OS.str();
+		using SummaryTuple = Poco::Tuple<std::string, std::string, std::string, std::string, int, int, int>;
+		return RunSelectQuery<SummaryTuple>(
+			Type_, Pool_, Logger_, Out,
+			[](const SummaryTuple &R) {
+				return JobStatusSummary{R.get<0>(), R.get<1>(), R.get<2>(), R.get<3>(), R.get<4>(), R.get<5>(), R.get<6>()};
+			},
+			[&](auto &Stmt, auto &Rows) {
+				Stmt << ConvertParams(
+							"SELECT j.id, j.type, j.venue_id, j.status, "
+							"COALESCE(c.succeeded_count, 0)::int, "
+							"COALESCE(c.failed_count, 0)::int, "
+							"COALESCE(c.pending_count, 0)::int "
+							"FROM jobs j LEFT JOIN LATERAL ("
+							"SELECT COUNT(*) FILTER (WHERE kv.value = 'succeeded') AS succeeded_count, "
+							"COUNT(*) FILTER (WHERE kv.value = 'failed') AS failed_count, "
+							"COUNT(*) FILTER (WHERE kv.value = 'pending') AS pending_count "
+							"FROM jsonb_each_text(j.devices) kv) c ON TRUE "
+							"WHERE j.requested_by = ? "
+							"AND j.id IN (SELECT jsonb_array_elements_text(CAST(? AS jsonb)))"),
+					Poco::Data::Keywords::into(Rows), Poco::Data::Keywords::use(tUserId),
+					Poco::Data::Keywords::use(tJobIdsJson);
+			});
 	}
 
 } // namespace OpenWifi

@@ -45,6 +45,16 @@ namespace OpenWifi {
 
 	enum class CreateJobStatus { Created, Conflict, Error };
 
+	struct JobStatusSummary {
+		std::string id;
+		std::string type;
+		std::string venue_id;
+		std::string status;
+		int succeeded_count = 0;
+		int failed_count = 0;
+		int pending_count = 0;
+	};
+
 	class JobsDB {
 	  public:
 		JobsDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L);
@@ -66,6 +76,7 @@ namespace OpenWifi {
 		bool CompleteJobIfNoPendingDevices(const std::string &JobId, const std::string &OwnerInstance, std::uint64_t LeaseGeneration, bool &Completed);
 		bool FailJob(const std::string &JobId, const std::string &OwnerInstance, std::uint64_t LeaseGeneration);
 		bool FailJobsWithExhaustedAttempts(std::vector<DurableJobRecord> &FailedJobs);
+		bool GetJobsStatusForUser(const std::string &UserId, const std::vector<std::string> &JobIds, std::vector<JobStatusSummary> &Out);
 
 	  private:
 		OpenWifi::DBType Type_;
