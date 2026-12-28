@@ -309,6 +309,17 @@ target_link_libraries(retryable_transaction_test PRIVATE
 add_test(NAME retryable_transaction_test COMMAND retryable_transaction_test)
 set_tests_properties(retryable_transaction_test PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(jobs_db_test
+        tests/framework_tests/JobsDB_test.cpp
+        src/storage/storage_jobs.cpp
+)
+target_link_libraries(jobs_db_test PRIVATE
+        ${Poco_LIBRARIES}
+        fmt::fmt)
+
+add_test(NAME jobs_db_test COMMAND jobs_db_test)
+set_tests_properties(jobs_db_test PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(kafka_consumer_roles_test
         tests/framework_tests/KafkaConsumerRoles_test.cpp
         src/framework/KafkaManager.cpp
