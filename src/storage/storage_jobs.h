@@ -17,6 +17,8 @@
 
 namespace OpenWifi {
 
+	class DbTransaction;
+
 	struct DurableJobRecord {
 		std::string id;
 		std::string type;
@@ -43,7 +45,8 @@ namespace OpenWifi {
 		}
 	};
 
-	enum class CreateJobStatus { Created, Conflict, Error };
+	enum class CreateJobStatus { Created, Conflict, VenueNotFound, Error };
+	enum class VenueTransferStatus { Allowed, Conflict, Error };
 
 	struct JobStatusSummary {
 		std::string id;
@@ -65,11 +68,12 @@ namespace OpenWifi {
 									   const std::string &VenueId,
 									   const std::optional<std::string> &Revision,
 									   const std::string &RequestedBy,
-									   const std::vector<std::string> &SerialNumbers,
 									   const std::string &OwnerInstance,
 									   std::uint64_t LeaseDurationSec, std::uint32_t MaxAttempts,
+									   std::vector<std::string> &SerialNumbers,
 									   DurableJobRecord &CreatedJob);
 
+		VenueTransferStatus AuthorizeVenueTransfer(DbTransaction &tx, const std::string &SourceVenueId, const std::string &TargetVenueId);
 		bool ClaimExpiredJobs(const std::string &NewOwnerInstance, std::uint64_t LeaseDurationSec, std::uint32_t Limit, std::vector<DurableJobRecord> &ClaimedJobs);
 		bool RenewLease(const std::string &JobId, const std::string &OwnerInstance, std::uint64_t LeaseGeneration, std::uint64_t LeaseDurationSec, bool &Renewed);
 		bool UpdateDeviceStatus(const std::string &JobId, const std::string &OwnerInstance, std::uint64_t LeaseGeneration, const std::string &SerialNumber,const std::string &NewDeviceStatus, std::uint64_t LeaseDurationSec, bool &OwnershipValid);

@@ -5,6 +5,7 @@
 
 #include "storage/storage_jobs.h"
 
+#include <set>
 #include <sstream>
 #include <unordered_set>
 
@@ -127,6 +128,18 @@ namespace OpenWifi {
 			}
 			return false;
 		}
+
+		bool RunVenueStringQuery(DbTransaction &Tx, const char *Sql, const std::string &VenueId) {
+			std::string tVenue = VenueId, Out;
+			Poco::Data::Statement Stmt(Tx.Session());
+			Stmt << Sql, Poco::Data::Keywords::into(Out), Poco::Data::Keywords::use(tVenue);
+			Stmt.execute();
+			return !Out.empty();
+		}
+
+		constexpr const char *kLockVenueSql = "SELECT id FROM venues WHERE id = $1 FOR UPDATE";
+		constexpr const char *kRunningJobSql =
+			"SELECT id FROM jobs WHERE venue_id = $1 AND status = 'running' LIMIT 1";
 	} // namespace
 
 	JobsDB::JobsDB(OpenWifi::DBType T, Poco::Data::SessionPool &P, Poco::Logger &L) : Type_(T), Pool_(P), Logger_(L) {}
@@ -168,29 +181,39 @@ namespace OpenWifi {
 	CreateJobStatus JobsDB::CreateVenueJob(
 		const std::string &Id, const std::string &Type, const std::string &VenueId,
 		const std::optional<std::string> &Revision, const std::string &RequestedBy,
-		const std::vector<std::string> &SerialNumbers, const std::string &OwnerInstance,
-		std::uint64_t LeaseDurationSec, std::uint32_t MaxAttempts,
+		const std::string &OwnerInstance, std::uint64_t LeaseDurationSec,
+		std::uint32_t MaxAttempts, std::vector<std::string> &SerialNumbers,
 		DurableJobRecord &CreatedJob) {
+		SerialNumbers.clear();
 		if (Type_ != OpenWifi::DBType::pgsql)
 			return CreateJobStatus::Error;
 		try {
-			std::map<std::string, std::string> DeviceStates;
-			Poco::JSON::Object DevicesObj;
-			for (const auto &Sn : SerialNumbers) {
-				if (DeviceStates.emplace(Sn, "pending").second)
-					DevicesObj.set(Sn, "pending");
-			}
-			std::ostringstream OS;
-			DevicesObj.stringify(OS);
-			std::string DevicesJson = OS.str();
-
-			Poco::Data::Session Session = Pool_.get();
-			Session.begin();
+			DbTransaction tx(Pool_.get(), Logger_);
 			try {
-				std::string tId = Id, tType = Type, tVenue = VenueId, tRev = Revision.value_or(""), tReq = RequestedBy, tOwner = OwnerInstance;
+				if (!RunVenueStringQuery(tx, kLockVenueSql, VenueId))
+					return CreateJobStatus::VenueNotFound;
+				if (RunVenueStringQuery(tx, kRunningJobSql, VenueId))
+					return CreateJobStatus::Conflict;
+
+				std::string tVenue = VenueId;
+				Poco::Data::Statement EnumStmt(tx.Session());
+				EnumStmt << "SELECT DISTINCT serialnumber FROM inventory WHERE venue = $1 ORDER BY serialnumber ASC", Poco::Data::Keywords::into(SerialNumbers), Poco::Data::Keywords::use(tVenue);
+				EnumStmt.execute();
+
+				std::map<std::string, std::string> DeviceStates;
+				Poco::JSON::Object DevicesObj;
+				for (const auto &Sn : SerialNumbers) {
+					DeviceStates.emplace(Sn, "pending");
+					DevicesObj.set(Sn, "pending");
+				}
+				std::ostringstream OS;
+				DevicesObj.stringify(OS);
+				std::string DevicesJson = OS.str();
+
+				std::string tId = Id, tType = Type, tRev = Revision.value_or(""), tReq = RequestedBy, tOwner = OwnerInstance;
 				Poco::Int64 tLease = static_cast<Poco::Int64>(LeaseDurationSec);
 				int tMax = static_cast<int>(MaxAttempts);
-				Poco::Data::Statement Stmt(Session);
+				Poco::Data::Statement Stmt(tx.Session());
 				std::string Sql =
 					"INSERT INTO jobs "
 					"(id, type, venue_id, revision, requested_by, status, owner_instance, "
@@ -208,15 +231,19 @@ namespace OpenWifi {
 					Poco::Data::Keywords::use(tLease), Poco::Data::Keywords::use(tMax),
 					Poco::Data::Keywords::use(DevicesJson);
 				Stmt.execute();
-				Session.commit();
+				if (!tx.Commit()) {
+					SerialNumbers.clear();
+					return CreateJobStatus::Error;
+				}
 
-				CreatedJob = DurableJobRecord{Id, Type, VenueId, Revision, RequestedBy, "running",OwnerInstance, 1, 1, MaxAttempts, std::move(DeviceStates)};
+				CreatedJob = DurableJobRecord{Id,		   Type,		 VenueId,
+											  Revision,	   RequestedBy,	 "running",
+											  OwnerInstance, 1,			 1,
+											  MaxAttempts, std::move(DeviceStates)};
 				return CreateJobStatus::Created;
 			} catch (const Poco::Exception &E) {
-				try {
-					Session.rollback();
-				} catch (...) {
-				}
+				SerialNumbers.clear();
+				tx.MarkFailed(E);
 				if (detail::ExtractSqlState(E) == "23505" &&
 					(E.displayText().find("jobs_one_running_per_venue_idx") != std::string::npos ||
 					 E.message().find("jobs_one_running_per_venue_idx") != std::string::npos)) {
@@ -225,9 +252,43 @@ namespace OpenWifi {
 				Logger_.log(E);
 			}
 		} catch (const Poco::Exception &E) {
+			SerialNumbers.clear();
 			Logger_.log(E);
 		}
 		return CreateJobStatus::Error;
+	}
+
+	VenueTransferStatus JobsDB::AuthorizeVenueTransfer(DbTransaction &tx, const std::string &SourceVenueId, const std::string &TargetVenueId) {
+		if (Type_ != OpenWifi::DBType::pgsql) {
+			tx.MarkFailed();
+			return VenueTransferStatus::Error;
+		}
+		if (SourceVenueId == TargetVenueId)
+			return VenueTransferStatus::Allowed;
+
+		std::set<std::string> VenueIds;
+		if (!SourceVenueId.empty())
+			VenueIds.insert(SourceVenueId);
+		if (!TargetVenueId.empty())
+			VenueIds.insert(TargetVenueId);
+
+		try {
+			for (const auto &Vid : VenueIds) {
+				if (!RunVenueStringQuery(tx, kLockVenueSql, Vid)) {
+					tx.MarkFailed();
+					return VenueTransferStatus::Error;
+				}
+			}
+			if (!SourceVenueId.empty() && RunVenueStringQuery(tx, kRunningJobSql, SourceVenueId))
+				return VenueTransferStatus::Conflict;
+			return VenueTransferStatus::Allowed;
+		} catch (const Poco::Exception &E) {
+			Logger_.log(E);
+			tx.MarkFailed(E);
+		} catch (...) {
+			tx.MarkFailed();
+		}
+		return VenueTransferStatus::Error;
 	}
 
 	bool JobsDB::ClaimExpiredJobs(const std::string &NewOwnerInstance,

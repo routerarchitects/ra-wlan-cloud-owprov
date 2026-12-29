@@ -591,6 +591,19 @@ namespace OpenWifi {
 			inventory.entity.clear();
 		}
 
+		if (storage->Type() == OpenWifi::DBType::pgsql && before.venue != inventory.venue) {
+			const auto transferStatus =
+				storage->JobsDB().AuthorizeVenueTransfer(tx, before.venue, inventory.venue);
+			if (transferStatus == VenueTransferStatus::Conflict) {
+				(void)tx.Rollback();
+				Conflict(RESTAPI::Errors::VenueTransferBlockedByRunningJob);
+				return false;
+			}
+			if (transferStatus != VenueTransferStatus::Allowed) {
+				return false;
+			}
+		}
+
 		bool unchanged = false;
 		if (!creating && db.IsMySQL()) {
 			InventoryDBRecordType oldValues, newValues;
@@ -951,7 +964,9 @@ namespace OpenWifi {
 			}
 			if (!DB_.CreateRecord(tx, newObject) ||
 				!SaveInventory(tx, newObject, inventory, venueId, false) || !tx.Commit()) {
-				return InternalError(RESTAPI::Errors::RecordNotCreated);
+				if (!Response->sent())
+					InternalError(RESTAPI::Errors::RecordNotCreated);
+				return;
 			}
 		} catch (const Poco::Exception &e) {
 			Logger().log(e);
@@ -1036,7 +1051,9 @@ namespace OpenWifi {
 			}
 			auto &inventoryDB = StorageService()->InventoryDB();
 			if (shouldSyncInventory && !SaveInventory(tx, existingObject, inventory, venueId, setConfiguration)) {
-				return InternalError(RESTAPI::Errors::RecordNotUpdated);
+				if (!Response->sent())
+					InternalError(RESTAPI::Errors::RecordNotUpdated);
+				return;
 			}
 			if (rawObject->has("configuration") && existingObject.deviceConfiguration.empty() &&
 				!inventoryDB.CleanupConfiguration(tx, previousConfiguration, "")) {

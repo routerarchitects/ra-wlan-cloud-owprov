@@ -181,6 +181,16 @@ jobs:
             -e PGDATABASE=owprov_test \
             owprov-build:test /owprov/cmake-build/jobs_db_test
 
+      - name: Run Venue Job Transfer PostgreSQL Integration Tests
+        run: |
+          docker run --rm --network host \
+            -e PGHOST=127.0.0.1 \
+            -e PGPORT=5432 \
+            -e PGUSER=postgres \
+            -e PGPASSWORD=postgres \
+            -e PGDATABASE=owprov_test \
+            owprov-build:test /owprov/cmake-build/device_type_cache_integration_test
+
       - name: Run Multi-Instance Startup Lock Tests
         run: |
           docker run --rm --network host \

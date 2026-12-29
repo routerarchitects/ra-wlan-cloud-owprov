@@ -388,22 +388,23 @@ namespace OpenWifi {
 
 		auto EnqueueVenueJob = [&](const std::string &JobType,
 								   const std::optional<std::string> &Revision) {
-			ProvObjects::SerialNumberList SNL;
-			if (!StorageService()->InventoryDB().GetDevicesForVenue(UUID, SNL.serialNumbers)) {
-				return InternalError(RESTAPI::Errors::InternalError);
-			}
-			if (UserInfo_.userinfo.id.empty()) {
+			if (StorageService()->Type() == OpenWifi::DBType::pgsql &&
+				UserInfo_.userinfo.id.empty()) {
 				return UnAuthorized(RESTAPI::Errors::ACCESS_DENIED);
 			}
+			ProvObjects::SerialNumberList SNL;
 			const auto JobId = MicroServiceCreateUUID();
 			const std::string &RequestedBy = UserInfo_.userinfo.id;
 			DurableJobRecord CreatedJob;
 			const auto Status = StorageService()->JobsDB().CreateVenueJob(
-				JobId, JobType, UUID, Revision, RequestedBy, SNL.serialNumbers,
+				JobId, JobType, UUID, Revision, RequestedBy,
 				MicroServiceRuntimeInstanceId(), JobController::LeaseDurationSeconds(),
-				JobController::MaxAttempts(), CreatedJob);
+				JobController::MaxAttempts(), SNL.serialNumbers, CreatedJob);
 			if (Status == CreateJobStatus::Conflict) {
 				return Conflict(RESTAPI::Errors::VenueJobAlreadyRunning);
+			}
+			if (Status == CreateJobStatus::VenueNotFound) {
+				return NotFound();
 			}
 			if (Status != CreateJobStatus::Created) {
 				return InternalError(RESTAPI::Errors::RecordNotCreated);

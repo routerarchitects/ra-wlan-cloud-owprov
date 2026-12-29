@@ -12,6 +12,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <unistd.h>
 #include <vector>
 
 #include "Poco/JSON/Array.h"
@@ -38,8 +40,11 @@
 #undef protected
 
 #include "AutoDiscovery.h"
+#include "JobController.h"
+#include "Poco/Data/PostgreSQL/Connector.h"
 #include "RESTAPI/RESTAPI_configurations_handler.h"
 #include "RESTAPI/RESTAPI_inventory_handler.h"
+#include "RESTAPI/RESTAPI_sub_devices_handler.h"
 #include "RESTAPI/RESTAPI_entity_handler.h"
 #include "RESTAPI/RESTAPI_venue_handler.h"
 #include "UI_Prov_WebSocketNotifications.h"
@@ -57,6 +62,13 @@ namespace {
 	std::string gTestDataDir;
 	std::atomic<uint64_t> gUuidSeq{1};
 	std::string gMockFmsEndpoint;
+	bool gUsePostgresStorage = false;
+	std::string gPgHost, gPgPort = "5432", gPgUser = "postgres", gPgPassword = "postgres",
+						 gPgDatabase = "owprov_test", gLimitedUserId;
+	std::atomic<int> gConfigureCalls{0}, gSetOwnerShipCalls{0}, gSetSubscriberCalls{0},
+		gActiveTestJobs{0}, gStartedTestJobs{0};
+	std::atomic<bool> gPauseTestJobs{false}, gPauseInFlightDevice{false},
+		gInFlightDeviceEntered{false};
 } // namespace
 
 namespace OpenWifi {
@@ -65,10 +77,27 @@ namespace OpenWifi {
 
 	std::string MicroServiceConfigGetString(const std::string &Key,
 											const std::string &DefaultValue) {
-		if (Key == "storage.type")
-			return "sqlite";
-		if (Key == "storage.type.sqlite.db")
-			return "device_type_cache_test.db";
+		if (gUsePostgresStorage) {
+			if (Key == "storage.type")
+				return "postgresql";
+			if (Key == "storage.type.postgresql.host")
+				return gPgHost;
+			if (Key == "storage.type.postgresql.port")
+				return gPgPort;
+			if (Key == "storage.type.postgresql.username")
+				return gPgUser;
+			if (Key == "storage.type.postgresql.password")
+				return gPgPassword;
+			if (Key == "storage.type.postgresql.database")
+				return gPgDatabase;
+			if (Key == "storage.type.postgresql.connectiontimeout")
+				return "5";
+		} else {
+			if (Key == "storage.type")
+				return "sqlite";
+			if (Key == "storage.type.sqlite.db")
+				return "device_type_cache_test.db";
+		}
 		return DefaultValue;
 	}
 
@@ -77,6 +106,8 @@ namespace OpenWifi {
 	std::uint64_t MicroServiceConfigGetInt(const std::string &Key, std::uint64_t DefaultValue) {
 		if (Key == "storage.type.sqlite.maxsessions")
 			return 4;
+		if (Key == "storage.type.postgresql.maxsessions")
+			return 16;
 		return DefaultValue;
 	}
 
@@ -126,6 +157,7 @@ namespace OpenWifi {
 						 std::string &) { return true; }
 			bool Configure(RESTAPIHandler *, const std::string &, Poco::JSON::Object::Ptr &,
 						   Poco::JSON::Object::Ptr &) {
+				gConfigureCalls++;
 				return true;
 			}
 			bool Delete(RESTAPIHandler *, const std::string &) { return true; }
@@ -133,6 +165,7 @@ namespace OpenWifi {
 				return true;
 			}
 			bool SetSubscriber(RESTAPIHandler *, const std::string &, const std::string &) {
+				gSetSubscriberCalls++;
 				return true;
 			}
 			bool SetEntity(RESTAPIHandler *, const std::string &, const std::string &) {
@@ -140,6 +173,7 @@ namespace OpenWifi {
 			}
 			bool SetOwnerShip(RESTAPIHandler *, const std::string &, const std::string &,
 							  const std::string &, const std::string &) {
+				gSetOwnerShipCalls++;
 				return true;
 			}
 		} // namespace GW::Device
@@ -190,7 +224,44 @@ namespace OpenWifi {
 		} // namespace Analytics
 	} // namespace SDK
 
-	void RegisterJobTypes() {}
+	namespace {
+		class PausedTestJob : public Job {
+		  public:
+			PausedTestJob(const DurableJobRecord &Rec, Poco::Logger &L)
+				: Job(Rec, "PausedTestJob", L) {}
+			void run() final {
+				struct ActiveGuard {
+					ActiveGuard() {
+						gActiveTestJobs.fetch_add(1);
+						gStartedTestJobs.fetch_add(1);
+					}
+					~ActiveGuard() { gActiveTestJobs.fetch_sub(1); }
+				} activeGuard;
+				Start();
+				if (gPauseInFlightDevice.load()) {
+					const auto pending = PendingDevices();
+					if (!pending.empty()) {
+						const std::string inFlightSn = pending.front();
+						ExecuteDeviceTask(inFlightSn, [&]() -> std::optional<bool> {
+							gInFlightDeviceEntered = true;
+							while (gPauseInFlightDevice.load() && !ShouldStop()) {
+								Poco::Thread::trySleep(10);
+							}
+							return true;
+						});
+					}
+				}
+				while (gPauseTestJobs.load() && !ShouldStop()) {
+					Poco::Thread::trySleep(10);
+				}
+			}
+		};
+		Job *CreateTestJob(const DurableJobRecord &Rec, Poco::Logger &L) {
+			return new PausedTestJob(Rec, L);
+		}
+	} // namespace
+
+	void RegisterJobTypes() { JobController()->SetJobFactory(&CreateTestJob); }
 
 	namespace ProvWebSocketNotifications {
 		void VenueFWUpgradeCompletion(const std::string &, VenueFWUpgradeList_t &) {}
@@ -198,8 +269,21 @@ namespace OpenWifi {
 		void VenueRebootCompletion(const std::string &, VenueRebootList_t &) {}
 	}
 
-	bool AuthClient::IsAuthorized(const std::string &, SecurityObjects::UserInfoAndPolicy &,
-								  std::uint64_t, bool &, bool &, bool) {
+	bool AuthClient::IsAuthorized(const std::string &Token, SecurityObjects::UserInfoAndPolicy &U,
+								  std::uint64_t, bool &, bool &Contacted, bool) {
+		Contacted = true;
+		if (Token == "pg-root-token") {
+			U.userinfo.id = "pg-root-user";
+			U.userinfo.email = "root@test.local";
+			U.userinfo.userRole = SecurityObjects::ROOT;
+			return true;
+		}
+		if (Token == "pg-limited-token" && !gLimitedUserId.empty()) {
+			U.userinfo.id = gLimitedUserId;
+			U.userinfo.email = "limited@test.local";
+			U.userinfo.userRole = SecurityObjects::ADMIN;
+			return true;
+		}
 		return false;
 	}
 	bool AuthClient::IsValidApiKey(const std::string &, SecurityObjects::UserInfoAndPolicy &,
@@ -477,12 +561,17 @@ namespace {
 	class FakeHTTPServerRequest : public Poco::Net::HTTPServerRequest {
 	  public:
 		FakeHTTPServerRequest(const std::string &method, const std::string &uri,
-							  const std::string &body, Poco::Net::HTTPServerResponse &response)
+							  const std::string &body, Poco::Net::HTTPServerResponse &response,
+							  const std::string &bearerToken = "")
 			: body_(body), response_(response), params_(new Poco::Net::HTTPServerParams) {
 			setMethod(method);
 			setURI(uri);
-			set("X-INTERNAL-NAME", "owprov-test");
-			set("X-API-KEY", "test-key");
+			if (bearerToken.empty()) {
+				set("X-INTERNAL-NAME", "owprov-test");
+				set("X-API-KEY", "test-key");
+			} else {
+				set("Authorization", "Bearer " + bearerToken);
+			}
 			if (!body.empty()) {
 				setContentType("application/json");
 				setContentLength(static_cast<std::streamsize>(body.size()));
@@ -506,12 +595,13 @@ namespace {
 	Poco::Net::HTTPServerResponse::HTTPStatus
 	InvokeHandler(const std::string &method, const std::string &uri,
 				  const RESTAPIHandler::BindingMap &bindings, const std::string &body,
-				  std::string *responseBody = nullptr) {
+				  std::string *responseBody = nullptr, const std::string &bearerToken = "") {
 		static RESTAPI_GenericServerAccounting accounting;
 		static std::atomic<uint64_t> txId{1};
 		FakeHTTPServerResponse response;
-		FakeHTTPServerRequest request(method, uri, body, response);
-		HandlerT handler(bindings, Poco::Logger::root(), accounting, txId.fetch_add(1), true);
+		FakeHTTPServerRequest request(method, uri, body, response, bearerToken);
+		HandlerT handler(bindings, Poco::Logger::root(), accounting, txId.fetch_add(1),
+						 bearerToken.empty());
 		handler.handleRequest(request, response);
 		if (responseBody != nullptr) {
 			*responseBody = response.BodyString();
@@ -727,6 +817,324 @@ namespace {
 		}
 	}
 
+	std::string EnvOr(const char *Name, const std::string &Fallback) {
+		const char *V = std::getenv(Name);
+		return (V && *V) ? std::string(V) : Fallback;
+	}
+
+	void TestVenueJobTransferLockingPostgres(Poco::Util::Application &app) {
+		gPgHost = EnvOr("PGHOST", EnvOr("TEST_POSTGRES_HOST", ""));
+		if (gPgHost.empty()) {
+			std::cout << "[DeviceTypeCacheIntegration_test] PGHOST not set; skipping PostgreSQL transfer-lock handler tests.\n";
+			return;
+		}
+		gPgPort = EnvOr("PGPORT", "5432");
+		gPgUser = EnvOr("PGUSER", "postgres");
+		gPgPassword = EnvOr("PGPASSWORD", "postgres");
+		gPgDatabase = EnvOr("PGDATABASE", "owprov_test");
+		Check(gPgDatabase == "owprov_test", "Set PGDATABASE=owprov_test for PostgreSQL tests");
+
+		const std::string baseConn = "host=" + gPgHost + " user=" + gPgUser +
+									 " password=" + gPgPassword + " dbname=" + gPgDatabase +
+									 " port=" + gPgPort + " connect_timeout=5";
+		Poco::Data::PostgreSQL::Connector::registerConnector();
+		const std::string schema = "dtc_venue_lock_pg_" + std::to_string(getpid());
+		{
+			Poco::Data::Session admin("PostgreSQL", baseConn);
+			admin << "CREATE SCHEMA IF NOT EXISTS " + schema, Poco::Data::Keywords::now;
+			Poco::Data::SessionPool tmpPool(
+				"PostgreSQL", baseConn + " options=-csearch_path=" + schema, 1, 2, 10);
+			OpenWifi::InventoryDB tmpInv(OpenWifi::DBType::pgsql, tmpPool, Poco::Logger::root());
+			(void)tmpInv.Create();
+			Poco::Data::Session idxSession = tmpPool.get();
+			idxSession << "CREATE UNIQUE INDEX IF NOT EXISTS inventory_serial_canonical_unique_idx "
+						  "ON inventory (lower(serialnumber))",
+				Poco::Data::Keywords::now;
+		}
+
+		struct PgGuard {
+			std::string conn, schema;
+			~PgGuard() {
+				gPauseInFlightDevice = false;
+				gPauseTestJobs = false;
+				KafkaManager()->KafkaEnabled_ = false;
+				JobController()->Stop();
+				StorageService()->Stop();
+				StorageService()->Pool().shutdown();
+				unsetenv("PGOPTIONS");
+				try {
+					Poco::Data::Session s("PostgreSQL", conn);
+					s << "DROP SCHEMA IF EXISTS " + schema + " CASCADE", Poco::Data::Keywords::now;
+				} catch (...) {
+				}
+			}
+		} pgGuard{baseConn, schema};
+
+		setenv("PGOPTIONS", ("-csearch_path=" + schema).c_str(), 1);
+		gUsePostgresStorage = true;
+		JobController()->initialize(app);
+		KafkaManager()->KafkaEnabled_ = true;
+		Check(StorageService()->Start() == 0, "PostgreSQL StorageService must start");
+		Check(JobController()->Start() == 0, "JobController must start");
+
+		ProvObjects::Entity ent;
+		ent.info.id = MicroServiceCreateUUID();
+		ent.info.name = "pg-ent";
+		ent.parent = EntityDB::RootUUID();
+		ent.deviceRules.rrm = "inherit";
+		Check(StorageService()->EntityDB().CreateRecord(ent), "seed entity");
+		auto mkVenue = [&](const std::string &name, const std::string &sub = "") {
+			ProvObjects::Venue v;
+			v.info.id = MicroServiceCreateUUID();
+			v.info.name = name;
+			v.entity = ent.info.id;
+			v.subscriber = sub;
+			v.deviceRules.rrm = "inherit";
+			Check(StorageService()->VenueDB().CreateRecord(v), "seed " + name);
+			return v.info.id;
+		};
+		const auto targetSub = MicroServiceCreateUUID();
+		const auto venueA = mkVenue("pg-venue-a"), venueB = mkVenue("pg-venue-b"),
+				   venueC = mkVenue("pg-venue-c"), subVenueB = mkVenue("pg-sub-venue-b", targetSub);
+		ProvObjects::Operator op;
+		op.info.id = MicroServiceCreateUUID();
+		op.info.name = "pg-sub-op";
+		op.entityId = ent.info.id;
+		Check(StorageService()->OperatorDB().CreateRecord(op), "seed operator");
+
+		gLimitedUserId = MicroServiceCreateUUID();
+		ProvObjects::ManagementPolicy pol;
+		pol.info.id = MicroServiceCreateUUID();
+		pol.info.name = "va-only";
+		pol.entries.push_back(ProvObjects::ManagementPolicyEntry{
+			.users = {gLimitedUserId}, .resources = {"entity", "venue", "inventory"},
+			.access = {"FULL"}, .policy = "allow"});
+		Check(StorageService()->PolicyDB().CreateRecord(pol), "seed policy");
+		ProvObjects::ManagementRole role;
+		role.info.id = MicroServiceCreateUUID();
+		role.info.name = "va-role";
+		role.users = {gLimitedUserId};
+		role.managementPolicy = pol.info.id;
+		role.venue = venueA;
+		Check(StorageService()->RolesDB().CreateRecord(role), "seed role");
+
+		auto mkDev = [&](const std::string &sn, const std::string &vId, const std::string &sub = "") {
+			ProvObjects::InventoryTag tag;
+			tag.info.id = MicroServiceCreateUUID();
+			tag.info.name = sn;
+			tag.serialNumber = sn;
+			tag.venue = vId;
+			tag.entity = vId.empty() ? ent.info.id : "";
+			tag.subscriber = sub;
+			tag.deviceType = "edgecore_eap101";
+			tag.devClass = "any";
+			auto tx = StorageService()->BeginTransaction();
+			Check(StorageService()->InventoryDB().CreateRecord(tx, tag) &&
+					  StorageService()->InventoryDB().MovePlacement(tx, {}, tag) && tx.Commit(),
+				  "seed dev " + sn);
+		};
+		const std::string snPending = "aa2200000001", snDone = "aa2200000002",
+						  snSub = "aa2200000003", snIdle = "aa2200000005",
+						  snEnt = "aa2200000006", snClaim = "aa2200000007";
+		mkDev(snPending, venueA);
+		mkDev(snDone, venueA);
+		mkDev(snSub, venueA, MicroServiceCreateUUID());
+		mkDev(snIdle, venueC);
+		mkDev(snEnt, "");
+		mkDev(snClaim, venueA);
+
+		auto drainKafka = []() {
+			auto &q = KafkaManager()->ProducerThr_.Queue_;
+			size_t n = 0;
+			while (q.size() > 0) {
+				Poco::AutoPtr<Poco::Notification> item(q.dequeueNotification());
+				if (dynamic_cast<const KafkaMessage *>(item.get()) != nullptr)
+					++n;
+			}
+			return n;
+		};
+		auto resetSpies = [&]() {
+			drainKafka();
+			gConfigureCalls = 0;
+			gSetOwnerShipCalls = 0;
+			gSetSubscriberCalls = 0;
+		};
+		auto readJobDevicesJson = [](const std::string &jobId) {
+			std::string json, idCopy = jobId;
+			Poco::Data::Session s = StorageService()->Pool().get();
+			s << "SELECT devices::text FROM jobs WHERE id = $1",
+				Poco::Data::Keywords::into(json), Poco::Data::Keywords::use(idCopy),
+				Poco::Data::Keywords::now;
+			return json;
+		};
+		auto setJobTerminalStatus = [](const std::string &jobId, const std::string &status) {
+			std::string idCopy = jobId, stCopy = status;
+			Poco::Data::Session s = StorageService()->Pool().get();
+			s << "UPDATE jobs SET status = $1, completed_at = 1700000000 WHERE id = $2",
+				Poco::Data::Keywords::use(stCopy), Poco::Data::Keywords::use(idCopy),
+				Poco::Data::Keywords::now;
+		};
+		auto expireJobLease = [](const std::string &jobId) {
+			std::string idCopy = jobId;
+			Poco::Data::Session s = StorageService()->Pool().get();
+			s << "UPDATE jobs SET lease_expires_at = lease_expires_at - 1000 WHERE id = $1",
+				Poco::Data::Keywords::use(idCopy), Poco::Data::Keywords::now;
+		};
+		auto putInventory = [](const std::string &sn, const nlohmann::json &body,
+							   const std::string &token = "pg-root-token",
+							   std::string *respBody = nullptr) {
+			return InvokeHandler<RESTAPI_inventory_handler>(
+				Poco::Net::HTTPRequest::HTTP_PUT, "/api/v1/inventory/" + sn,
+				{{"serialnumber", sn}}, body.dump(), respBody, token);
+		};
+		auto assertUnchanged = [&](const std::string &sn, const std::string &expectedVenue,
+								   const std::string &otherVenue, const std::string &jobId,
+								   const std::string &expectedJson) {
+			ProvObjects::InventoryTag cur;
+			Check(StorageService()->InventoryDB().GetRecord("serialNumber", sn, cur) &&
+					  cur.venue == expectedVenue, sn + " must stay in source venue");
+			ProvObjects::Venue vs, vd;
+			Check(StorageService()->VenueDB().GetRecord("id", expectedVenue, vs) &&
+					  std::find(vs.devices.begin(), vs.devices.end(), cur.info.id) != vs.devices.end(),
+				  "source venue devices list must stay intact");
+			Check(StorageService()->VenueDB().GetRecord("id", otherVenue, vd) &&
+					  std::find(vd.devices.begin(), vd.devices.end(), cur.info.id) == vd.devices.end(),
+				  "destination venue devices list must stay intact");
+			Check(readJobDevicesJson(jobId) == expectedJson && drainKafka() == 0 &&
+					  gSetOwnerShipCalls == 0 && gConfigureCalls == 0 && gSetSubscriberCalls == 0,
+				  "rejected transfer must emit no Kafka/OWGW updates or alter job snapshot");
+		};
+		auto assertBlockedTransfer = [&](const std::string &sn, const nlohmann::json &body,
+										 const std::string &otherVenue, const std::string &jobId,
+										 const std::string &expectedJson, const std::string &msg) {
+			resetSpies();
+			std::string conflictBody;
+			Check(putInventory(sn, body, "pg-root-token", &conflictBody) ==
+						  Poco::Net::HTTPResponse::HTTP_CONFLICT &&
+					  conflictBody.find("1203:") != std::string::npos,
+				  msg);
+			assertUnchanged(sn, venueA, otherVenue, jobId, expectedJson);
+		};
+		auto startPausedVenueJob = [&](const std::string &venueId, const std::string &query,
+									   bool pauseInFlight) {
+			const int prevStarted = gStartedTestJobs.load();
+			gPauseTestJobs = true;
+			gInFlightDeviceEntered = false;
+			gPauseInFlightDevice = pauseInFlight;
+			std::string resp;
+			Check(InvokeHandler<RESTAPI_venue_handler>(
+					  Poco::Net::HTTPRequest::HTTP_PUT, "/api/v1/venue/" + venueId + "?" + query,
+					  {{"uuid", venueId}}, "{}", &resp, "pg-root-token") ==
+					  Poco::Net::HTTPResponse::HTTP_OK,
+				  "start " + query);
+			Check(WaitUntil([&]() { return gStartedTestJobs.load() > prevStarted; }),
+				  "test job worker must enter run()");
+			return nlohmann::json::parse(resp).at("jobId").get<std::string>();
+		};
+		auto finishPausedVenueJob = [&](const std::string &jobId, const std::string &status) {
+			setJobTerminalStatus(jobId, status);
+			gPauseInFlightDevice = false;
+			gPauseTestJobs = false;
+			Check(WaitUntil([&]() { return gActiveTestJobs.load() == 0; }),
+				  "test job worker must exit before next iteration");
+			gInFlightDeviceEntered = false;
+		};
+
+		Check(InvokeHandler<RESTAPI_venue_handler>(Poco::Net::HTTPRequest::HTTP_PUT,
+												   "/api/v1/venue/" + venueA + "?rebootAllDevices=true",
+												   {{"uuid", venueA}}, "{}", nullptr) ==
+				  Poco::Net::HTTPResponse::HTTP_FORBIDDEN,
+			  "empty requester id on PostgreSQL must return 403");
+
+		int opIdx = 0;
+		for (const auto &opQuery : std::vector<std::string>{
+				 "updateAllDevices=true", "rebootAllDevices=true",
+				 "upgradeAllDevices=true&revision=TIP-v1.0.0"}) {
+			const auto jobId = startPausedVenueJob(venueA, opQuery, true);
+			bool valid = false;
+			Check(StorageService()->JobsDB().UpdateDeviceStatus(jobId, "owprov-test", 1, snDone,
+																  "succeeded", 180, valid) && valid,
+				  "mark snDone succeeded");
+			const std::string snPost = "aa220000010" + std::to_string(opIdx++);
+			mkDev(snPost, venueA);
+			const auto snapJson = readJobDevicesJson(jobId);
+
+			Check(WaitUntil([&]() { return gInFlightDeviceEntered.load(); }),
+				  "in-flight device operation must start executing");
+			assertBlockedTransfer(snPending, {{"venue", venueB}, {"devClass", "any"}}, venueB,
+								  jobId, snapJson, "in-flight A->B during " + opQuery);
+
+			Check(putInventory(snPending, {{"venue", venueB}, {"devClass", "any"}},
+							   "pg-limited-token") == Poco::Net::HTTPResponse::HTTP_FORBIDDEN,
+				  "non-root without destination permission must get 403");
+			Check(putInventory(snSub, {{"venue", venueB}, {"devClass", "any"}}) ==
+					  Poco::Net::HTTPResponse::HTTP_BAD_REQUEST,
+				  "subscriber-assigned device must get 400 StillInUse");
+
+			for (const auto &[sn, body, label] : std::vector<std::tuple<std::string, nlohmann::json, std::string>>{
+					 {snPending, {{"venue", venueB}, {"devClass", "any"}}, "pending A->B"},
+					 {snDone, {{"venue", venueB}, {"devClass", "any"}}, "succeeded A->B"},
+					 {snPost, {{"venue", venueB}, {"devClass", "any"}}, "post-snapshot A->B"},
+					 {snPending, {{"entity", ent.info.id}, {"devClass", "any"}}, "A->entity clear"},
+					 {snPending, {{"venue", ""}, {"devClass", "any"}}, "explicit venue clear"}}) {
+				assertBlockedTransfer(sn, body, venueB, jobId, snapJson, label + " during " + opQuery);
+			}
+
+			resetSpies();
+			const auto claimBody =
+				nlohmann::json{{"name", "claim-blocked"}, {"subscriberId", targetSub},
+							   {"serialNumber", snClaim}, {"deviceGroup", "olg"},
+							   {"operatorId", op.info.id}, {"deviceType", "edgecore_eap101"}}
+					.dump();
+			Check(InvokeHandler<RESTAPI_sub_devices_handler>(
+					  Poco::Net::HTTPRequest::HTTP_POST, "/api/v1/subscriberDevice/0",
+					  {{"uuid", "0"}}, claimBody, nullptr, "pg-root-token") ==
+					  Poco::Net::HTTPResponse::HTTP_CONFLICT,
+				  "subscriber claim out of venueA during " + opQuery + " must return 409");
+			ProvObjects::SubscriberDevice absentSub;
+			Check(!StorageService()->SubscriberDeviceDB().GetRecord("serialNumber", snClaim,
+																	absentSub),
+				  "conflicted subscriber claim must roll back subscriber_devices row");
+			assertUnchanged(snClaim, venueA, subVenueB, jobId, snapJson);
+
+			if (opQuery == "rebootAllDevices=true") {
+				expireJobLease(jobId);
+				assertBlockedTransfer(snPending, {{"venue", venueB}, {"devClass", "any"}}, venueB,
+									  jobId, snapJson, "expired running job A->B");
+			}
+			finishPausedVenueJob(jobId, (opQuery == "rebootAllDevices=true") ? "failed" : "completed");
+		}
+
+		// Destination B running job allows C->B, entity->B, same-venue edit, and fails closed on DB error
+		mkDev("bb2200000001", venueB);
+		const auto bJobId = startPausedVenueJob(venueB, "rebootAllDevices=true", false);
+		const auto bSnapBefore = readJobDevicesJson(bJobId);
+		for (const auto &[sn, body, label] : std::vector<std::tuple<std::string, nlohmann::json, std::string>>{
+				 {snIdle, {{"venue", venueB}, {"devClass", "any"}}, "idle C->running B"},
+				 {snEnt, {{"venue", venueB}, {"devClass", "any"}}, "entity->running B"},
+				 {std::string("bb2200000001"), {{"name", "same-venue-edit"}, {"devClass", "any"}}, "same-venue edit"}}) {
+			Check(putInventory(sn, body) == Poco::Net::HTTPResponse::HTTP_OK, label + " must succeed");
+		}
+		Check(readJobDevicesJson(bJobId) == bSnapBefore, "entering B must leave B snapshot unchanged");
+
+		{
+			Poco::Data::Session s = StorageService()->Pool().get();
+			s << "ALTER TABLE jobs RENAME TO jobs_unavailable", Poco::Data::Keywords::now;
+			const auto errSt = putInventory(snIdle, {{"venue", venueA}, {"devClass", "any"}});
+			s << "ALTER TABLE jobs_unavailable RENAME TO jobs", Poco::Data::Keywords::now;
+			ProvObjects::InventoryTag cur;
+			Check(errSt == Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR &&
+					  StorageService()->InventoryDB().GetRecord("serialNumber", snIdle, cur) &&
+					  cur.venue == venueB,
+				  "DB error during transfer check must return 500 and leave device in venueB");
+		}
+		finishPausedVenueJob(bJobId, "completed");
+		Check(putInventory(snPending, {{"venue", venueB}, {"devClass", "any"}}) ==
+				  Poco::Net::HTTPResponse::HTTP_OK,
+			  "transfer A->B must succeed after venueA job completed/failed");
+		std::cout << "[DeviceTypeCacheIntegration_test] PostgreSQL venue transfer locking handler tests passed.\n";
+	}
+
 } // namespace
 
 int main() {
@@ -766,6 +1174,14 @@ int main() {
 	DeviceTypeCache()->Stop();
 	StorageService()->Stop();
 	fmsServer.stop();
+	if (result == EXIT_SUCCESS) {
+		try {
+			TestVenueJobTransferLockingPostgres(app);
+		} catch (const std::exception &error) {
+			std::cerr << "POSTGRES TEST FAILURE: " << error.what() << '\n';
+			result = EXIT_FAILURE;
+		}
+	}
 	std::filesystem::remove_all(gTestDataDir);
 	if (result == EXIT_SUCCESS) {
 		std::cout << "DeviceTypeCacheIntegration_test passed.\n";

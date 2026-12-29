@@ -447,6 +447,7 @@ add_executable(device_type_cache_integration_test
         src/StorageService.cpp
         src/RESTAPI/RESTAPI_configurations_handler.cpp
         src/RESTAPI/RESTAPI_inventory_handler.cpp
+        src/RESTAPI/RESTAPI_sub_devices_handler.cpp
         src/RESTAPI/RESTAPI_entity_handler.cpp
         src/RESTAPI/RESTAPI_venue_handler.cpp
         src/JobController.cpp

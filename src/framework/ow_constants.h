@@ -455,6 +455,9 @@ namespace OpenWifi::RESTAPI::Errors {
 	static const struct msg VenueJobAlreadyRunning {
 		1202, "An active operation is already running for this venue."
 	};
+	static const struct msg VenueTransferBlockedByRunningJob {
+		1203, "A bulk operation is running on the source venue. Retry the transfer after it finishes."
+	};
 	static const struct msg FirstSubscriberDeviceMustBeOLG {
 		1194, "First subscriber device must have deviceGroup 'olg'."
 	};
