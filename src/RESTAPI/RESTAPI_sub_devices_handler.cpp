@@ -870,6 +870,16 @@ namespace OpenWifi {
 					return BadRequest(RESTAPI::Errors::CouldNotBeDeleted,
 									  "Repair the inventory venue ownership before deleting this device.");
 				}
+				if (StorageService()->Type() == OpenWifi::DBType::pgsql && !inventory.venue.empty()) {
+					const auto TransferStatus = StorageService()->JobsDB().AuthorizeVenueTransfer(tx, inventory.venue, "");
+					if (TransferStatus == VenueTransferStatus::Conflict) {
+						(void)tx.Rollback();
+						return Conflict(RESTAPI::Errors::VenueTransferBlockedByRunningJob);
+					}
+					if (TransferStatus != VenueTransferStatus::Allowed) {
+						return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+					}
+				}
 			}
 
 			if (!DB_.DeleteRecord(tx, "id", lockedDevice.info.id) ||

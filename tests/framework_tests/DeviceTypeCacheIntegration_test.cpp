@@ -1517,6 +1517,87 @@ namespace {
 		Check(putInventory(snPending, {{"venue", venueB}, {"devClass", "any"}}) ==
 				  Poco::Net::HTTPResponse::HTTP_OK,
 			  "transfer A->B must succeed after venueA job completed/failed");
+
+		// F8: Inventory & subscriber-device deletion blocked during running venue job, allowed after completion
+		{
+			auto isConflict1203 = [](const std::string &body) {
+				const auto j = nlohmann::json::parse(body);
+				return j.at("ErrorCode") == 409 &&
+					   j.at("ErrorDescription").get<std::string>().find("1203:") !=
+						   std::string::npos;
+			};
+
+			const std::string delJobId = startPausedVenueJob(venueA, "rebootAllDevices=true", false);
+			const std::string delSnap = readJobDevicesJson(delJobId);
+			resetSpies();
+			std::string invDelBody;
+			const auto invDelSt = InvokeHandler<RESTAPI_inventory_handler>(
+				Poco::Net::HTTPRequest::HTTP_DELETE, "/api/v1/inventory/" + snDone,
+				{{"serialnumber", snDone}}, "", &invDelBody, "pg-root-token");
+			ProvObjects::InventoryTag curInv;
+			Check(invDelSt == Poco::Net::HTTPResponse::HTTP_CONFLICT &&
+					  isConflict1203(invDelBody) && drainKafka() == 0 &&
+					  readJobDevicesJson(delJobId) == delSnap &&
+					  StorageService()->InventoryDB().GetRecord("serialNumber", snDone, curInv) &&
+					  curInv.venue == venueA,
+				  "inventory DELETE must return 409 and leave device in venueA while venueA job is running");
+
+			finishPausedVenueJob(delJobId, "completed");
+			Check(InvokeHandler<RESTAPI_inventory_handler>(
+					  Poco::Net::HTTPRequest::HTTP_DELETE, "/api/v1/inventory/" + snDone,
+					  {{"serialnumber", snDone}}, "", nullptr, "pg-root-token") ==
+					  Poco::Net::HTTPResponse::HTTP_OK,
+				  "inventory DELETE must succeed after venueA job completes");
+			Check(InvokeHandler<RESTAPI_inventory_handler>(
+					  Poco::Net::HTTPRequest::HTTP_POST, "/api/v1/inventory/" + snDone,
+					  {{"serialnumber", snDone}},
+					  nlohmann::json({{"serialNumber", snDone},
+									  {"name", snDone},
+									  {"deviceType", "edgecore_eap101"},
+									  {"devClass", "any"},
+									  {"venue", venueB}})
+						  .dump(),
+					  nullptr, "pg-root-token") == Poco::Net::HTTPResponse::HTTP_OK &&
+					  StorageService()->InventoryDB().GetRecord("serialNumber", snDone, curInv) &&
+					  curInv.venue == venueB,
+				  "deleted device must be recreatable in venueB after venueA job completes");
+
+			const std::string snSubDel = "aa2200000008";
+			std::string subCreateResp;
+			Check(InvokeHandler<RESTAPI_sub_devices_handler>(
+					  Poco::Net::HTTPRequest::HTTP_POST, "/api/v1/subscriberDevice/0",
+					  {{"uuid", "0"}},
+					  nlohmann::json({{"serialNumber", snSubDel},
+									  {"name", snSubDel},
+									  {"deviceType", "edgecore_eap101"},
+									  {"subscriberId", targetSub},
+									  {"operatorId", op.info.id},
+									  {"deviceGroup", "olg"}})
+						  .dump(),
+					  &subCreateResp, "pg-root-token") == Poco::Net::HTTPResponse::HTTP_OK,
+				  "seed subscriber device in subVenueB for F8 delete check");
+			const std::string subDelId = nlohmann::json::parse(subCreateResp).at("id").get<std::string>();
+
+			const std::string subJobId = startPausedVenueJob(subVenueB, "rebootAllDevices=true", false);
+			resetSpies();
+			std::string subDelBody;
+			const auto subDelSt = InvokeHandler<RESTAPI_sub_devices_handler>(
+				Poco::Net::HTTPRequest::HTTP_DELETE, "/api/v1/subscriberDevice/" + subDelId,
+				{{"uuid", subDelId}}, "", &subDelBody, "pg-root-token");
+			Check(subDelSt == Poco::Net::HTTPResponse::HTTP_CONFLICT &&
+					  isConflict1203(subDelBody) && drainKafka() == 0 &&
+					  StorageService()->InventoryDB().GetRecord("serialNumber", snSubDel, curInv) &&
+					  curInv.venue == subVenueB,
+				  "subscriberDevice DELETE must return 409 and leave device in subVenueB");
+
+			finishPausedVenueJob(subJobId, "completed");
+			Check(InvokeHandler<RESTAPI_sub_devices_handler>(
+					  Poco::Net::HTTPRequest::HTTP_DELETE, "/api/v1/subscriberDevice/" + subDelId,
+					  {{"uuid", subDelId}}, "", nullptr, "pg-root-token") ==
+					  Poco::Net::HTTPResponse::HTTP_OK,
+				  "subscriberDevice DELETE must succeed after subVenueB job completes");
+		}
+
 		TestVenueUpgradeRuleLookupFailurePostgres(*jobCtrlCap);
 		std::cout << "[DeviceTypeCacheIntegration_test] PostgreSQL venue transfer locking handler tests passed.\n";
 	}
