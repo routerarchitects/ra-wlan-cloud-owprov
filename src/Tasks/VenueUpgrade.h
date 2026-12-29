@@ -99,7 +99,17 @@ namespace OpenWifi {
 				N.content.title = fmt::format("Upgrading {} devices.", Venue.info.name);
 				N.content.jobId = JobId();
 				ProvObjects::DeviceRules Rules;
-				StorageService()->VenueDB().EvaluateDeviceRules(Venue.info.id, Rules);
+				try {
+					StorageService()->VenueDB().EvaluateDeviceRules(
+						Venue.info.id, Rules, ORM::ReadErrors::Propagate);
+				} catch (const ORM::ReadFailure &) {
+					poco_warning(Logger(), fmt::format(
+						"Firmware rule lookup failed for job {}, venue {}, generation {}",
+						JobId(), Venue.info.id, LeaseGeneration()));
+					MarkOwnershipLost();
+					Utils::SetThreadName("free");
+					return;
+				}
 				RunBoundedDevicePool<VenueDeviceUpgrade>(
 					Pending,
 					[&](const std::string &Sn) {

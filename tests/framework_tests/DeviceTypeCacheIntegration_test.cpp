@@ -34,14 +34,18 @@
 #define private public
 #define protected public
 #include "DeviceTypeCache.h"
+#include "JobController.h"
+#include "Tasks/VenueUpgrade.h"
 #include "framework/EventBusManager.h"
 #include "framework/KafkaManager.h"
 #undef private
 #undef protected
 
 #include "AutoDiscovery.h"
-#include "JobController.h"
+#include "Poco/Channel.h"
 #include "Poco/Data/PostgreSQL/Connector.h"
+#include "Poco/Message.h"
+#include "Poco/SplitterChannel.h"
 #include "RESTAPI/RESTAPI_configurations_handler.h"
 #include "RESTAPI/RESTAPI_inventory_handler.h"
 #include "RESTAPI/RESTAPI_sub_devices_handler.h"
@@ -66,7 +70,8 @@ namespace {
 	std::string gPgHost, gPgPort = "5432", gPgUser = "postgres", gPgPassword = "postgres",
 						 gPgDatabase = "owprov_test", gLimitedUserId;
 	std::atomic<int> gConfigureCalls{0}, gSetOwnerShipCalls{0}, gSetSubscriberCalls{0},
-		gActiveTestJobs{0}, gStartedTestJobs{0};
+		gActiveTestJobs{0}, gStartedTestJobs{0}, gUpgradeCalls{0}, gFirmwareRequests{0},
+		gFwUpgradeCompletions{0};
 	std::atomic<bool> gPauseTestJobs{false}, gPauseInFlightDevice{false},
 		gInFlightDeviceEntered{false};
 } // namespace
@@ -108,6 +113,8 @@ namespace OpenWifi {
 			return 4;
 		if (Key == "storage.type.postgresql.maxsessions")
 			return 16;
+		if (Key == "job.scan.interval")
+			return 1;
 		return DefaultValue;
 	}
 
@@ -154,7 +161,10 @@ namespace OpenWifi {
 		namespace GW::Device {
 			bool Reboot(const std::string &, uint64_t) { return true; }
 			bool Upgrade(RESTAPIHandler *, const std::string &, uint64_t, const std::string &,
-						 std::string &) { return true; }
+						 std::string &) {
+				gUpgradeCalls++;
+				return true;
+			}
 			bool Configure(RESTAPIHandler *, const std::string &, Poco::JSON::Object::Ptr &,
 						   Poco::JSON::Object::Ptr &) {
 				gConfigureCalls++;
@@ -179,8 +189,12 @@ namespace OpenWifi {
 		} // namespace GW::Device
 
 		namespace FMS::Firmware {
-			bool GetFirmware(const std::string &, const std::string &, FMSObjects::Firmware &) {
-				return false;
+			bool GetFirmware(const std::string &, const std::string &rev,
+							 FMSObjects::Firmware &F) {
+				gFirmwareRequests++;
+				F.revision = rev;
+				F.uri = "https://fms.local/fw.bin";
+				return rev == "rev-1";
 			}
 			bool GetDeviceTypeFirmwares(const std::string &, std::vector<FMSObjects::Firmware> &) {
 				return false;
@@ -257,6 +271,12 @@ namespace OpenWifi {
 			}
 		};
 		Job *CreateTestJob(const DurableJobRecord &Rec, Poco::Logger &L) {
+			if (Rec.type == "venue_upgrade") {
+				if (!Rec.revision.has_value() || Rec.revision->empty())
+					return nullptr;
+				if (!gPauseTestJobs.load() && *Rec.revision == "rev-1")
+					return new VenueUpgrade(Rec, L);
+			}
 			return new PausedTestJob(Rec, L);
 		}
 	} // namespace
@@ -264,7 +284,9 @@ namespace OpenWifi {
 	void RegisterJobTypes() { JobController()->SetJobFactory(&CreateTestJob); }
 
 	namespace ProvWebSocketNotifications {
-		void VenueFWUpgradeCompletion(const std::string &, VenueFWUpgradeList_t &) {}
+		void VenueFWUpgradeCompletion(const std::string &, VenueFWUpgradeList_t &) {
+			gFwUpgradeCompletions++;
+		}
 		void VenueConfigUpdateCompletion(const std::string &, ConfigUpdateList_t &) {}
 		void VenueRebootCompletion(const std::string &, VenueRebootList_t &) {}
 	}
@@ -822,6 +844,377 @@ namespace {
 		return (V && *V) ? std::string(V) : Fallback;
 	}
 
+	std::string ReadJobDevicesJson(const std::string &jobId) {
+		std::string json, idCopy = jobId;
+		Poco::Data::Session s = StorageService()->Pool().get();
+		s << "SELECT devices::text FROM jobs WHERE id = $1", Poco::Data::Keywords::into(json),
+			Poco::Data::Keywords::use(idCopy), Poco::Data::Keywords::now;
+		return json;
+	}
+
+	void SetJobTerminalStatus(const std::string &jobId, const std::string &status) {
+		std::string idCopy = jobId, stCopy = status;
+		Poco::Data::Session s = StorageService()->Pool().get();
+		s << "UPDATE jobs SET status = $1, completed_at = 1700000000 WHERE id = $2",
+			Poco::Data::Keywords::use(stCopy), Poco::Data::Keywords::use(idCopy),
+			Poco::Data::Keywords::now;
+	}
+
+	void ExpireJobLease(const std::string &jobId) {
+		std::string idCopy = jobId;
+		std::uint64_t expired = Utils::Now() - 10;
+		Poco::Data::Session s = StorageService()->Pool().get();
+		s << "UPDATE jobs SET lease_expires_at = $1 WHERE id = $2",
+			Poco::Data::Keywords::use(expired), Poco::Data::Keywords::use(idCopy),
+			Poco::Data::Keywords::now;
+	}
+
+	struct CaptureChannel : public Poco::Channel {
+		std::mutex m;
+		std::vector<std::string> lines;
+		void log(const Poco::Message &msg) override {
+			std::lock_guard<std::mutex> g(m);
+			lines.push_back(msg.getText());
+		}
+		bool containsAll(const std::vector<std::string> &needles) {
+			std::lock_guard<std::mutex> g(m);
+			for (const auto &line : lines) {
+				if (std::all_of(needles.begin(), needles.end(), [&](const std::string &n) {
+						return line.find(n) != std::string::npos;
+					}))
+					return true;
+			}
+			return false;
+		}
+	};
+
+	void TestVenueUpgradeRuleLookupFailurePostgres(CaptureChannel &ctrlCap) {
+		struct JobSummary {
+			std::string status, revision;
+			std::uint32_t attempt_count = 0;
+			std::uint64_t lease_generation = 0;
+		};
+
+		auto mkEnt = [&](const std::string &name, const std::string &parentId,
+						 const std::string &fwRule) {
+			ProvObjects::Entity e;
+			e.info.id = MicroServiceCreateUUID();
+			e.info.name = name;
+			e.parent = parentId;
+			e.deviceRules.rrm = "inherit";
+			e.deviceRules.rcOnly = "inherit";
+			e.deviceRules.firmwareUpgrade = fwRule;
+			Check(StorageService()->EntityDB().CreateRecord(e), "seed F2A entity " + name);
+			return e.info.id;
+		};
+		auto mkVen = [&](const std::string &name, const std::string &entityId,
+						 const std::string &parentId, const std::string &fwRule) {
+			ProvObjects::Venue v;
+			v.info.id = MicroServiceCreateUUID();
+			v.info.name = name;
+			v.entity = entityId;
+			v.parent = parentId;
+			v.deviceRules.rrm = "inherit";
+			v.deviceRules.rcOnly = "inherit";
+			v.deviceRules.firmwareUpgrade = fwRule;
+			Check(StorageService()->VenueDB().CreateRecord(v), "seed F2A venue " + name);
+			return v.info.id;
+		};
+		auto mkDev = [&](const std::string &sn, const std::string &venueId) {
+			ProvObjects::InventoryTag t;
+			t.info.id = MicroServiceCreateUUID();
+			t.info.name = sn;
+			t.serialNumber = sn;
+			t.deviceType = "edgecore_eap101";
+			t.devClass = "any";
+			t.venue = venueId;
+			t.deviceRules.rrm = "inherit";
+			t.deviceRules.rcOnly = "inherit";
+			t.deviceRules.firmwareUpgrade = "inherit";
+			Check(StorageService()->InventoryDB().CreateRecord(t), "seed F2A device " + sn);
+		};
+
+		const auto ancestorEnt = mkEnt("f2a-ancestor-ent", EntityDB::RootUUID(), "no");
+		const auto childEnt = mkEnt("f2a-child-ent", ancestorEnt, "inherit");
+		const auto parentVen = mkVen("f2a-parent-ven", childEnt, "", "inherit");
+		const auto childVen = mkVen("f2a-child-ven", "", parentVen, "inherit");
+		const auto overrideVen = mkVen("f2a-override-ven", childEnt, "", "yes");
+		const std::string snPending = "ff2a00000001", snPriorDone = "ff2a00000002",
+						  snOverride = "ff2a00000003";
+		mkDev(snPending, childVen);
+		mkDev(snPriorDone, childVen);
+		mkDev(snOverride, overrideVen);
+
+		{
+			Poco::Data::Session s = StorageService()->Pool().get();
+			s << "CREATE TABLE IF NOT EXISTS f2a_fault_cfg ("
+				 "tbl TEXT PRIMARY KEY, target_id TEXT NOT NULL, fail_on_call INT NOT NULL, "
+				 "call_count INT NOT NULL DEFAULT 0)",
+				Poco::Data::Keywords::now;
+			s << "CREATE OR REPLACE FUNCTION f2a_fault_check(p_tbl TEXT, p_id TEXT) "
+				 "RETURNS BOOLEAN LANGUAGE plpgsql AS $$ "
+				 "DECLARE v_target TEXT; v_fail INT; v_cnt INT; BEGIN "
+				 "SELECT target_id, fail_on_call, call_count INTO v_target, v_fail, v_cnt "
+				 "FROM f2a_fault_cfg WHERE tbl = p_tbl; "
+				 "IF FOUND AND (v_target = '*' OR v_target = p_id) THEN "
+				 "v_cnt := v_cnt + 1; "
+				 "UPDATE f2a_fault_cfg SET call_count = v_cnt WHERE tbl = p_tbl; "
+				 "IF v_fail < 0 OR (v_fail > 0 AND v_cnt = v_fail) THEN "
+				 "RAISE EXCEPTION 'injected f2a read failure on % (%)', p_tbl, p_id; "
+				 "END IF; END IF; RETURN TRUE; END; $$",
+				Poco::Data::Keywords::now;
+		}
+
+		auto wrapFaultViews = [&](bool enable) {
+			Poco::Data::Session s = StorageService()->Pool().get();
+			for (const std::string tbl : {"venues", "entities", "inventory"}) {
+				const std::string keyCol = (tbl == "inventory") ? "serialnumber" : "id";
+				if (enable) {
+					s << "ALTER TABLE " + tbl + " RENAME TO " + tbl + "_backing",
+						Poco::Data::Keywords::now;
+					s << "DO $$ DECLARE cols TEXT; BEGIN "
+						 "SELECT string_agg(CASE WHEN column_name = 'name' THEN "
+						 "'CASE WHEN f2a_fault_check(''' || '" + tbl + "' || ''', " + keyCol + ") THEN name ELSE name END AS name' "
+						 "ELSE quote_ident(column_name) END, ', ' ORDER BY ordinal_position) INTO cols "
+						 "FROM information_schema.columns "
+						 "WHERE table_schema = current_schema() AND table_name = '" + tbl + "_backing'; "
+						 "EXECUTE 'CREATE VIEW " + tbl + " AS SELECT ' || cols || ' FROM " + tbl + "_backing'; "
+						 "END $$",
+						Poco::Data::Keywords::now;
+				} else {
+					s << "DROP VIEW IF EXISTS " + tbl, Poco::Data::Keywords::now;
+					s << "ALTER TABLE " + tbl + "_backing RENAME TO " + tbl,
+						Poco::Data::Keywords::now;
+				}
+			}
+		};
+		wrapFaultViews(true);
+
+		auto setFault = [&](const std::string &tbl, const std::string &targetId, int failOnCall) {
+			Poco::Data::Session s = StorageService()->Pool().get();
+			std::string t = tbl, id = targetId;
+			int foc = failOnCall;
+			s << "DELETE FROM f2a_fault_cfg WHERE tbl <> 'inventory'", Poco::Data::Keywords::now;
+			if (!t.empty()) {
+				s << "INSERT INTO f2a_fault_cfg (tbl, target_id, fail_on_call, call_count) "
+					 "VALUES ($1, $2, $3, 0)",
+					Poco::Data::Keywords::use(t), Poco::Data::Keywords::use(id),
+					Poco::Data::Keywords::use(foc), Poco::Data::Keywords::now;
+			}
+		};
+		auto faultCallCount = [&](const std::string &tbl) {
+			Poco::Data::Session s = StorageService()->Pool().get();
+			std::string t = tbl;
+			int cnt = 0;
+			s << "SELECT COALESCE(MAX(call_count), 0) FROM f2a_fault_cfg WHERE tbl = $1",
+				Poco::Data::Keywords::into(cnt), Poco::Data::Keywords::use(t),
+				Poco::Data::Keywords::now;
+			return cnt;
+		};
+		auto readJobSummary = [&](const std::string &jobId) {
+			JobSummary sum;
+			std::string jid = jobId;
+			Poco::Data::Session s = StorageService()->Pool().get();
+			s << "SELECT status, attempt_count, lease_generation, COALESCE(revision, '') "
+				 "FROM jobs WHERE id = $1",
+				Poco::Data::Keywords::into(sum.status),
+				Poco::Data::Keywords::into(sum.attempt_count),
+				Poco::Data::Keywords::into(sum.lease_generation),
+				Poco::Data::Keywords::into(sum.revision),
+				Poco::Data::Keywords::use(jid), Poco::Data::Keywords::now;
+			return sum;
+		};
+		auto createUpgradeJob = [&](const std::string &venueId, bool seedPriorDone,
+									uint32_t maxAttempts = 3) {
+			const std::string jobId = MicroServiceCreateUUID();
+			std::vector<std::string> sns;
+			DurableJobRecord rec;
+			Check(StorageService()->JobsDB().CreateVenueJob(
+					  jobId, "venue_upgrade", venueId, std::string("rev-1"), "pg-root-user",
+					  MicroServiceRuntimeInstanceId(), 120, maxAttempts, sns, rec) ==
+					  CreateJobStatus::Created,
+				  "create F2A upgrade job");
+			if (seedPriorDone) {
+				bool ov = false;
+				Check(StorageService()->JobsDB().UpdateDeviceStatus(
+						  rec.id, rec.owner_instance, rec.lease_generation, snPriorDone,
+						  "succeeded", 120, ov) && ov,
+					  "seed prior succeeded device");
+				rec.devices[snPriorDone] = "succeeded";
+			}
+			return rec;
+		};
+		auto hasActiveJobs = [&]() {
+			std::lock_guard<std::recursive_mutex> g(JobController()->Mutex_);
+			return !JobController()->jobs_.empty();
+		};
+		auto resetCounters = [&]() {
+			gUpgradeCalls.store(0);
+			gFirmwareRequests.store(0);
+			gFwUpgradeCompletions.store(0);
+			Poco::Data::Session s = StorageService()->Pool().get();
+			s << "INSERT INTO f2a_fault_cfg (tbl, target_id, fail_on_call, call_count) "
+				 "VALUES ('inventory', '*', 0, 0) "
+				 "ON CONFLICT (tbl) DO UPDATE SET call_count = 0",
+				Poco::Data::Keywords::now;
+		};
+		auto runInThread = [](VenueUpgrade &job) {
+			job.NoteRenewed(120, std::chrono::steady_clock::now());
+			job.Start();
+			Poco::Thread t("f2a-worker");
+			t.start(job);
+			t.join();
+		};
+
+		const std::vector<std::tuple<std::string, std::string, std::string, int>> faultCases{
+			{"second-venue-read", "venues", childVen, 2},
+			{"parent-venue-read", "venues", parentVen, 1},
+			{"ancestor-entity-read", "entities", ancestorEnt, 1},
+		};
+		for (const auto &[label, tbl, targetId, failOnCall] : faultCases) {
+			for (const uint32_t gen : {1u, 2u}) {
+				auto rec = createUpgradeJob(childVen, true);
+				if (gen == 2u) {
+					Poco::Data::Session s = StorageService()->Pool().get();
+					std::string jid = rec.id;
+					s << "UPDATE jobs SET lease_generation = 2, attempt_count = 2 WHERE id = $1",
+						Poco::Data::Keywords::use(jid), Poco::Data::Keywords::now;
+					rec.lease_generation = 2;
+					rec.attempt_count = 2;
+				}
+				Poco::AutoPtr<CaptureChannel> chan(new CaptureChannel());
+				Poco::Logger &capLog = Poco::Logger::create("f2a-cap-" + label + "-" + std::to_string(gen),
+															 chan, Poco::Message::PRIO_TRACE);
+				setFault(tbl, targetId, failOnCall);
+				resetCounters();
+				VenueUpgrade job(rec, capLog);
+				runInThread(job);
+				setFault("", "", 0);
+
+				Check(job.IsOwnershipLost(),
+					  label + " must mark ownership lost on ORM::ReadFailure");
+				Check(gUpgradeCalls.load() == 0 && gFirmwareRequests.load() == 0 &&
+						  gFwUpgradeCompletions.load() == 0 && faultCallCount("inventory") == 0,
+					  label + " must start no device workers, FMS/OWGW calls, or completion notification");
+				Check(chan->containsAll({rec.id, childVen, "generation " + std::to_string(gen)}),
+					  label + " diagnostic must log job ID, venue ID, and lease generation");
+				const auto after = readJobSummary(rec.id);
+				const auto devs = nlohmann::json::parse(ReadJobDevicesJson(rec.id));
+				Check(after.status == "running" && after.attempt_count == gen &&
+						  after.revision == "rev-1" && devs.at(snPending) == "pending" &&
+						  devs.at(snPriorDone) == "succeeded",
+					  label + " must keep parent running, attempt_count unchanged, pending untouched, prior done intact");
+				SetJobTerminalStatus(rec.id, "failed");
+			}
+		}
+
+		// Recovery after DB restores with inherited deny ("no")
+		{
+			auto rec = createUpgradeJob(childVen, true);
+			setFault("entities", ancestorEnt, 1);
+			resetCounters();
+			{
+				VenueUpgrade initial(rec, JobController()->Logger());
+				runInThread(initial);
+				Check(initial.IsOwnershipLost(), "initial attempt must fail on DB read");
+			}
+			setFault("", "", 0);
+			ExpireJobLease(rec.id);
+			Check(WaitUntil([&]() { return readJobSummary(rec.id).status == "completed"; }),
+				  "recovered deny job must complete");
+			const auto devs = nlohmann::json::parse(ReadJobDevicesJson(rec.id));
+			Check(readJobSummary(rec.id).attempt_count == 2 && devs.at(snPending) == "failed" &&
+					  devs.at(snPriorDone) == "succeeded" && gFirmwareRequests.load() == 0 &&
+					  gUpgradeCalls.load() == 0,
+				  "recovered job with inherited deny must skip pending without FMS/OWGW calls");
+		}
+
+		// Recovery after DB restores with inherited allow ("yes")
+		{
+			wrapFaultViews(false);
+			ProvObjects::Entity anc;
+			Check(StorageService()->EntityDB().GetRecord("id", ancestorEnt, anc), "load ancestor");
+			anc.deviceRules.firmwareUpgrade = "yes";
+			Check(StorageService()->EntityDB().UpdateRecord("id", ancestorEnt, anc), "allow ancestor");
+			wrapFaultViews(true);
+
+			auto rec = createUpgradeJob(childVen, true);
+			setFault("venues", parentVen, 1);
+			resetCounters();
+			{
+				VenueUpgrade initial(rec, JobController()->Logger());
+				runInThread(initial);
+				Check(initial.IsOwnershipLost(), "initial attempt must fail on parent venue read");
+			}
+			setFault("", "", 0);
+			ExpireJobLease(rec.id);
+			Check(WaitUntil([&]() { return readJobSummary(rec.id).status == "completed"; }),
+				  "recovered allow job must complete");
+			const auto devs = nlohmann::json::parse(ReadJobDevicesJson(rec.id));
+			Check(readJobSummary(rec.id).attempt_count == 2 && devs.at(snPending) == "succeeded" &&
+					  devs.at(snPriorDone) == "succeeded" && gUpgradeCalls.load() == 1 &&
+					  faultCallCount("inventory") >= 1,
+				  "recovered allow job must upgrade only pending device");
+
+			wrapFaultViews(false);
+			anc.deviceRules.firmwareUpgrade = "no";
+			Check(StorageService()->EntityDB().UpdateRecord("id", ancestorEnt, anc), "restore deny");
+			wrapFaultViews(true);
+		}
+
+		// Explicit override ("yes") overrides inherited deny ("no")
+		{
+			auto rec = createUpgradeJob(overrideVen, false);
+			resetCounters();
+			VenueUpgrade job(rec, JobController()->Logger());
+			runInThread(job);
+			const auto devs = nlohmann::json::parse(ReadJobDevicesJson(rec.id));
+			Check(readJobSummary(rec.id).status == "completed" &&
+					  devs.at(snOverride) == "succeeded" && gUpgradeCalls.load() == 1,
+				  "explicit venue override must allow upgrade despite ancestor deny");
+		}
+
+		// Persistent read failure exhausts max_attempts via background scanner and releases venue
+		{
+			auto rec = createUpgradeJob(childVen, false, 2);
+			setFault("entities", ancestorEnt, -1);
+			{
+				VenueUpgrade attempt1(rec, JobController()->Logger());
+				runInThread(attempt1);
+				Check(attempt1.IsOwnershipLost(), "attempt 1 must relinquish on persistent error");
+			}
+			ExpireJobLease(rec.id);
+			Check(WaitUntil([&]() {
+					  const auto r = readJobSummary(rec.id);
+					  return r.attempt_count == 2 && r.lease_generation == 2 &&
+							 ctrlCap.containsAll({rec.id, childVen, "generation 2"}) &&
+							 !hasActiveJobs();
+				  },
+				  std::chrono::milliseconds(5000)),
+				  "attempt 2 must log rule lookup failure and relinquish ownership");
+			ExpireJobLease(rec.id);
+			Check(WaitUntil([&]() { return readJobSummary(rec.id).status == "failed"; }),
+				  "persistent failure must mark parent failed after attempt exhaustion");
+			setFault("", "", 0);
+			wrapFaultViews(false);
+			DurableJobRecord nextRec;
+			std::vector<std::string> sns;
+			Check(StorageService()->JobsDB().CreateVenueJob(
+					  MicroServiceCreateUUID(), "venue_upgrade", childVen, std::string("rev-1"),
+					  "pg-root-user", MicroServiceRuntimeInstanceId(), 120, 3, sns, nextRec) ==
+					  CreateJobStatus::Created,
+				  "venue must accept a new job after attempt exhaustion");
+			SetJobTerminalStatus(nextRec.id, "failed");
+		}
+
+		{
+			Poco::Data::Session s = StorageService()->Pool().get();
+			s << "DROP FUNCTION IF EXISTS f2a_fault_check(TEXT, TEXT)", Poco::Data::Keywords::now;
+			s << "DROP TABLE IF EXISTS f2a_fault_cfg", Poco::Data::Keywords::now;
+		}
+		std::cout << "[DeviceTypeCacheIntegration_test] PostgreSQL VenueUpgrade F2A rule lookup tests passed.\n";
+	}
+
 	void TestVenueJobTransferLockingPostgres(Poco::Util::Application &app) {
 		gPgHost = EnvOr("PGHOST", EnvOr("TEST_POSTGRES_HOST", ""));
 		if (gPgHost.empty()) {
@@ -854,11 +1247,14 @@ namespace {
 
 		struct PgGuard {
 			std::string conn, schema;
+			Poco::AutoPtr<Poco::Channel> origChan;
 			~PgGuard() {
 				gPauseInFlightDevice = false;
 				gPauseTestJobs = false;
 				KafkaManager()->KafkaEnabled_ = false;
 				JobController()->Stop();
+				if (origChan)
+					JobController()->Logger().setChannel(origChan);
 				StorageService()->Stop();
 				StorageService()->Pool().shutdown();
 				unsetenv("PGOPTIONS");
@@ -868,11 +1264,18 @@ namespace {
 				} catch (...) {
 				}
 			}
-		} pgGuard{baseConn, schema};
+		} pgGuard{baseConn, schema, nullptr};
 
 		setenv("PGOPTIONS", ("-csearch_path=" + schema).c_str(), 1);
 		gUsePostgresStorage = true;
 		JobController()->initialize(app);
+		Poco::AutoPtr<CaptureChannel> jobCtrlCap(new CaptureChannel());
+		pgGuard.origChan.assign(JobController()->Logger().getChannel(), true);
+		Poco::AutoPtr<Poco::SplitterChannel> splitChan(new Poco::SplitterChannel());
+		if (pgGuard.origChan)
+			splitChan->addChannel(pgGuard.origChan);
+		splitChan->addChannel(jobCtrlCap);
+		JobController()->Logger().setChannel(splitChan);
 		KafkaManager()->KafkaEnabled_ = true;
 		Check(StorageService()->Start() == 0, "PostgreSQL StorageService must start");
 		Check(JobController()->Start() == 0, "JobController must start");
@@ -959,27 +1362,9 @@ namespace {
 			gSetOwnerShipCalls = 0;
 			gSetSubscriberCalls = 0;
 		};
-		auto readJobDevicesJson = [](const std::string &jobId) {
-			std::string json, idCopy = jobId;
-			Poco::Data::Session s = StorageService()->Pool().get();
-			s << "SELECT devices::text FROM jobs WHERE id = $1",
-				Poco::Data::Keywords::into(json), Poco::Data::Keywords::use(idCopy),
-				Poco::Data::Keywords::now;
-			return json;
-		};
-		auto setJobTerminalStatus = [](const std::string &jobId, const std::string &status) {
-			std::string idCopy = jobId, stCopy = status;
-			Poco::Data::Session s = StorageService()->Pool().get();
-			s << "UPDATE jobs SET status = $1, completed_at = 1700000000 WHERE id = $2",
-				Poco::Data::Keywords::use(stCopy), Poco::Data::Keywords::use(idCopy),
-				Poco::Data::Keywords::now;
-		};
-		auto expireJobLease = [](const std::string &jobId) {
-			std::string idCopy = jobId;
-			Poco::Data::Session s = StorageService()->Pool().get();
-			s << "UPDATE jobs SET lease_expires_at = lease_expires_at - 1000 WHERE id = $1",
-				Poco::Data::Keywords::use(idCopy), Poco::Data::Keywords::now;
-		};
+		auto readJobDevicesJson = ReadJobDevicesJson;
+		auto setJobTerminalStatus = SetJobTerminalStatus;
+		auto expireJobLease = ExpireJobLease;
 		auto putInventory = [](const std::string &sn, const nlohmann::json &body,
 							   const std::string &token = "pg-root-token",
 							   std::string *respBody = nullptr) {
@@ -1132,6 +1517,7 @@ namespace {
 		Check(putInventory(snPending, {{"venue", venueB}, {"devClass", "any"}}) ==
 				  Poco::Net::HTTPResponse::HTTP_OK,
 			  "transfer A->B must succeed after venueA job completed/failed");
+		TestVenueUpgradeRuleLookupFailurePostgres(*jobCtrlCap);
 		std::cout << "[DeviceTypeCacheIntegration_test] PostgreSQL venue transfer locking handler tests passed.\n";
 	}
 
