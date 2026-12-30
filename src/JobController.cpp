@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "Poco/Exception.h"
+#include "Poco/NumberParser.h"
+#include "Poco/String.h"
 #include "StorageService.h"
 #include "fmt/format.h"
 #include "framework/MicroServiceFuncs.h"
@@ -45,8 +47,30 @@ namespace OpenWifi {
 	JobController::~JobController() = default;
 
 	namespace {
+		constexpr std::uint64_t kDefaultLeaseSec = 180;
+		constexpr std::uint64_t kDefaultHeartbeatSec = 30;
+		constexpr std::uint64_t kMinProductionLeaseSec = 90; // 60s max OWGW timeout + 30s margin
+		constexpr std::uint64_t kMaxProductionLeaseSec = 86400; // 24h cap prevents epoch/chrono overflow
+		std::atomic<std::uint64_t> gTestLeaseOverrideSec{0}, gTestHeartbeatOverrideSec{0};
+
 		std::uint64_t LeaseSafetyMarginSeconds(std::uint64_t LeaseDurationSec) {
 			return std::min<std::uint64_t>(5, std::max<std::uint64_t>(1, LeaseDurationSec / 4));
+		}
+
+		std::uint64_t MaxHeartbeatSeconds(std::uint64_t LeaseSec) {
+			const auto Margin = LeaseSafetyMarginSeconds(LeaseSec);
+			const auto SafetyBound = LeaseSec > Margin + 1 ? (LeaseSec - Margin - 1) : std::uint64_t{1};
+			return std::min(std::max<std::uint64_t>(1, LeaseSec / 3), SafetyBound);
+		}
+
+		std::uint64_t ReadConfigSeconds(const char *Key, std::uint64_t DefaultValue,
+										std::string *RawText = nullptr) {
+			const auto Text = Poco::trim(MicroServiceConfigGetString(Key, std::to_string(DefaultValue)));
+			if (RawText) *RawText = Text;
+			Poco::Int64 Parsed = 0;
+			return Poco::NumberParser::tryParse64(Text, Parsed) && Parsed > 0
+					   ? static_cast<std::uint64_t>(Parsed)
+					   : 0;
 		}
 	} // namespace
 
@@ -118,16 +142,27 @@ namespace OpenWifi {
 		MarkOwnershipLost();
 	}
 
+	void JobController::SetTimingOverridesForTesting(std::uint64_t LeaseSec,
+													 std::uint64_t HeartbeatSec) {
+		gTestLeaseOverrideSec.store(LeaseSec, std::memory_order_relaxed);
+		gTestHeartbeatOverrideSec.store(HeartbeatSec, std::memory_order_relaxed);
+	}
+
 	std::uint64_t JobController::LeaseDurationSeconds() {
-		return std::max<std::uint64_t>(3, MicroServiceConfigGetInt("job.lease.duration", 180));
+		if (const auto Override = gTestLeaseOverrideSec.load(std::memory_order_relaxed); Override > 0)
+			return Override;
+		return std::clamp(ReadConfigSeconds("job.lease.duration", kDefaultLeaseSec),
+						  kMinProductionLeaseSec, kMaxProductionLeaseSec);
 	}
 
 	std::uint64_t JobController::HeartbeatIntervalSeconds() {
 		const auto LeaseSec = LeaseDurationSeconds();
-		const auto MarginSec = LeaseSafetyMarginSeconds(LeaseSec);
-		const auto MaxHeartbeat = LeaseSec > MarginSec + 1 ? (LeaseSec - MarginSec - 1) : std::uint64_t{1};
-		const auto Configured = std::max<std::uint64_t>(1, MicroServiceConfigGetInt("job.heartbeat.interval", 30));
-		return std::min(Configured, MaxHeartbeat);
+		const auto Margin = LeaseSafetyMarginSeconds(LeaseSec);
+		const auto SafetyBound = LeaseSec > Margin + 1 ? (LeaseSec - Margin - 1) : std::uint64_t{1};
+		if (const auto Override = gTestHeartbeatOverrideSec.load(std::memory_order_relaxed); Override > 0)
+			return std::min(Override, SafetyBound);
+		const auto Raw = ReadConfigSeconds("job.heartbeat.interval", kDefaultHeartbeatSec);
+		return Raw == 0 ? 1 : std::min(Raw, MaxHeartbeatSeconds(LeaseSec));
 	}
 
 	std::uint32_t JobController::MaxAttempts() {
@@ -140,18 +175,23 @@ namespace OpenWifi {
 
 	int JobController::Start() {
 		poco_information(Logger(), "Starting...");
-		const auto RawLease = MicroServiceConfigGetInt("job.lease.duration", 180);
-		const auto RawHeartbeat = MicroServiceConfigGetInt("job.heartbeat.interval", 30);
 		const auto EffectiveLease = LeaseDurationSeconds();
 		const auto EffectiveHeartbeat = HeartbeatIntervalSeconds();
-		const auto MarginSec = LeaseSafetyMarginSeconds(EffectiveLease);
-		if (RawLease < 3 || RawHeartbeat == 0 || RawHeartbeat >= EffectiveLease - MarginSec) {
-			poco_warning(Logger(),
-						 fmt::format("Adjusted durable job timing configuration: lease={}s (was {}), "
-									 "heartbeat={}s (was {}), safety_margin={}s. "
-									 "Heartbeat + safety margin must be less than lease.",
-									 EffectiveLease, RawLease, EffectiveHeartbeat, RawHeartbeat,
-									 MarginSec));
+		const auto MaxHeartbeat = MaxHeartbeatSeconds(EffectiveLease);
+
+		std::string RawLeaseText, RawHbText;
+		const auto RawLease = ReadConfigSeconds("job.lease.duration", kDefaultLeaseSec, &RawLeaseText);
+		if (gTestLeaseOverrideSec.load(std::memory_order_relaxed) == 0 &&
+			(RawLease < kMinProductionLeaseSec || RawLease > kMaxProductionLeaseSec)) {
+			poco_warning(Logger(), fmt::format("Clamped unsafe job.lease.duration='{}' to {}s (valid [{}, {}]s).",
+											   RawLeaseText, EffectiveLease, kMinProductionLeaseSec,
+											   kMaxProductionLeaseSec));
+		}
+		const auto RawHb = ReadConfigSeconds("job.heartbeat.interval", kDefaultHeartbeatSec, &RawHbText);
+		if (gTestHeartbeatOverrideSec.load(std::memory_order_relaxed) == 0 &&
+			(RawHb == 0 || RawHb > MaxHeartbeat)) {
+			poco_warning(Logger(), fmt::format("Clamped unsafe job.heartbeat.interval='{}' to {}s (valid [1, {}]s).",
+											   RawHbText, EffectiveHeartbeat, MaxHeartbeat));
 		}
 		RegisterJobTypes();
 		if (!Running_) {

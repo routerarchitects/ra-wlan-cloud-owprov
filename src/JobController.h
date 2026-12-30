@@ -130,6 +130,8 @@ namespace OpenWifi {
 		static std::uint64_t HeartbeatIntervalSeconds();
 		static std::uint32_t MaxAttempts();
 		static std::uint64_t ScanIntervalSeconds();
+		static void SetTimingOverridesForTesting(std::uint64_t LeaseSec,
+												 std::uint64_t HeartbeatSec);
 
 		int Start() override;
 		void Stop() override;

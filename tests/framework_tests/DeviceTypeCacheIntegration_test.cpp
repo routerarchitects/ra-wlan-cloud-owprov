@@ -55,6 +55,7 @@
 #include "sdks/SDK_fms.h"
 #include "Signup.h"
 #include "StorageService.h"
+#include "Tasks/VenueConfigUpdater.h"
 #include "framework/AppServiceRegistry.h"
 #include "framework/AuthClient.h"
 #include "framework/ConfigurationValidator.h"
@@ -69,11 +70,12 @@ namespace {
 	bool gUsePostgresStorage = false;
 	std::string gPgHost, gPgPort = "5432", gPgUser = "postgres", gPgPassword = "postgres",
 						 gPgDatabase = "owprov_test", gLimitedUserId;
+	std::optional<std::string> gTestLeaseDurationStr, gTestHeartbeatStr;
 	std::atomic<int> gConfigureCalls{0}, gSetOwnerShipCalls{0}, gSetSubscriberCalls{0},
 		gActiveTestJobs{0}, gStartedTestJobs{0}, gUpgradeCalls{0}, gFirmwareRequests{0},
 		gFwUpgradeCompletions{0};
 	std::atomic<bool> gPauseTestJobs{false}, gPauseInFlightDevice{false},
-		gInFlightDeviceEntered{false};
+		gInFlightDeviceEntered{false}, gUseRealConfigUpdater{false};
 } // namespace
 
 namespace OpenWifi {
@@ -103,6 +105,10 @@ namespace OpenWifi {
 			if (Key == "storage.type.sqlite.db")
 				return "device_type_cache_test.db";
 		}
+		if (Key == "job.lease.duration" && gTestLeaseDurationStr.has_value())
+			return *gTestLeaseDurationStr;
+		if (Key == "job.heartbeat.interval" && gTestHeartbeatStr.has_value())
+			return *gTestHeartbeatStr;
 		return DefaultValue;
 	}
 
@@ -168,6 +174,11 @@ namespace OpenWifi {
 			bool Configure(RESTAPIHandler *, const std::string &, Poco::JSON::Object::Ptr &,
 						   Poco::JSON::Object::Ptr &) {
 				gConfigureCalls++;
+				if (gPauseInFlightDevice.load()) {
+					gInFlightDeviceEntered = true;
+					while (gPauseInFlightDevice.load())
+						Poco::Thread::trySleep(10);
+				}
 				return true;
 			}
 			bool Delete(RESTAPIHandler *, const std::string &) { return true; }
@@ -271,6 +282,8 @@ namespace OpenWifi {
 			}
 		};
 		Job *CreateTestJob(const DurableJobRecord &Rec, Poco::Logger &L) {
+			if (Rec.type == "venue_config_update" && gUseRealConfigUpdater.load())
+				return new VenueConfigUpdater(Rec, L);
 			if (Rec.type == "venue_upgrade") {
 				if (!Rec.revision.has_value() || Rec.revision->empty())
 					return nullptr;
@@ -1598,7 +1611,176 @@ namespace {
 				  "subscriberDevice DELETE must succeed after subVenueB job completes");
 		}
 
+		auto testJobLeaseHeartbeatSafeguards = [&]() {
+			struct Guard {
+				~Guard() {
+					gPauseInFlightDevice = false;
+					gInFlightDeviceEntered = false;
+					JobController()->Stop();
+					gUseRealConfigUpdater = false;
+					gTestLeaseDurationStr.reset();
+					gTestHeartbeatStr.reset();
+					JobController::SetTimingOverridesForTesting(0, 0);
+				}
+			} guard;
+			auto setLeaseExpiry = [&](std::string jid, std::uint64_t ts) {
+				Poco::Data::Session s = StorageService()->Pool().get();
+				s << "UPDATE jobs SET lease_expires_at = $1 WHERE id = $2",
+					Poco::Data::Keywords::use(ts), Poco::Data::Keywords::use(jid),
+					Poco::Data::Keywords::now;
+			};
+			auto readJobFields = [&](std::string jid, std::string &st, std::uint64_t &exp) {
+				Poco::Data::Session s = StorageService()->Pool().get();
+				s << "SELECT status, lease_expires_at FROM jobs WHERE id = $1",
+					Poco::Data::Keywords::into(st), Poco::Data::Keywords::into(exp),
+					Poco::Data::Keywords::use(jid), Poco::Data::Keywords::now;
+			};
+
+			JobController()->Stop();
+			Check(JobController::LeaseDurationSeconds() == 180 &&
+					  JobController::HeartbeatIntervalSeconds() == 30,
+				  "F6 defaults must remain 180/30 seconds");
+
+			const struct { const char *l, *h; std::uint64_t el, eh; } cases[] = {
+				{"", "30", 90, 30},       {"   ", " ", 90, 1},      {"abc", "xyz", 90, 1},
+				{"0", "30", 90, 30},      {"-5", "30", 90, 30},    {"3", "30", 90, 30},
+				{"89", "30", 90, 30},     {"90", "30", 90, 30},    {"240", "30", 240, 30},
+				{"86400", "30", 86400, 30}, {"100000", "30", 86400, 30},
+				{"180", "120", 180, 60},  {"90", "60", 90, 30},    {"180", "0", 180, 1},
+				{"180", "-10", 180, 1},
+			};
+			for (const auto &c : cases) {
+				gTestLeaseDurationStr = c.l;
+				gTestHeartbeatStr = c.h;
+				Check(JobController::LeaseDurationSeconds() == c.el &&
+						  JobController::HeartbeatIntervalSeconds() == c.eh,
+					  "F6 clamping mismatch for lease='" + std::string(c.l) + "' hb='" + c.h + "'");
+			}
+
+			gTestLeaseDurationStr = "3";
+			gTestHeartbeatStr = "120";
+			JobController()->Start();
+			JobController()->Stop();
+			Check(jobCtrlCap->containsAll({"job.lease.duration", "'3'", "90"}) &&
+					  jobCtrlCap->containsAll({"job.heartbeat.interval", "'120'", "30"}),
+				  "F6 startup diagnostics must identify low-end offending setting and effective value");
+			gTestLeaseDurationStr = "100000";
+			gTestHeartbeatStr = "30";
+			JobController()->Start();
+			JobController()->Stop();
+			Check(jobCtrlCap->containsAll({"job.lease.duration", "'100000'", "86400"}),
+				  "F6 startup diagnostics must identify upper-bound clamped lease");
+			gTestLeaseDurationStr.reset();
+			gTestHeartbeatStr.reset();
+
+			ProvObjects::DeviceConfiguration f6Cfg;
+			f6Cfg.info.id = MicroServiceCreateUUID();
+			f6Cfg.info.name = "f6-cfg";
+			f6Cfg.deviceTypes = {"edgecore_eap101"};
+			f6Cfg.configuration.push_back(ProvObjects::DeviceConfigurationElement{
+				.name = "unit", .description = "f6", .weight = 1,
+				.configuration = R"({"unit":{"timezone":"UTC"}})"});
+			Check(StorageService()->ConfigurationDB().CreateRecord(f6Cfg),
+				  "seed F6 configuration");
+
+			ProvObjects::Venue f6V;
+			f6V.info.id = MicroServiceCreateUUID();
+			f6V.info.name = "f6-ven";
+			f6V.entity = ent.info.id;
+			f6V.deviceRules.rrm = "inherit";
+			Check(StorageService()->VenueDB().CreateRecord(f6V), "seed F6 venue");
+			const std::string snF6 = "ff0600000001";
+			ProvObjects::InventoryTag f6Inv;
+			f6Inv.info.id = MicroServiceCreateUUID();
+			f6Inv.info.name = snF6;
+			f6Inv.serialNumber = snF6;
+			f6Inv.deviceType = "edgecore_eap101";
+			f6Inv.devClass = "any";
+			f6Inv.venue = f6V.info.id;
+			f6Inv.deviceConfiguration = {f6Cfg.info.id};
+			f6Inv.deviceRules.rrm = "inherit";
+			Check(StorageService()->InventoryDB().CreateRecord(f6Inv), "seed F6 device");
+
+			gUseRealConfigUpdater = true;
+			JobController()->SetJobFactory(CreateTestJob);
+			JobController::SetTimingOverridesForTesting(6, 4);
+			Check(JobController()->Start() == 0, "start JobController for F6 heartbeat test");
+
+			gConfigureCalls.store(0);
+			gInFlightDeviceEntered.store(false);
+			gPauseInFlightDevice.store(true);
+			std::string venueBody;
+			Check(InvokeHandler<RESTAPI_venue_handler>(
+					  Poco::Net::HTTPRequest::HTTP_PUT,
+					  "/api/v1/venue/" + f6V.info.id + "?updateAllDevices=true",
+					  {{"uuid", f6V.info.id}, {"updateAllDevices", "true"}}, "{}",
+					  &venueBody, "pg-root-token") == Poco::Net::HTTPResponse::HTTP_OK,
+				  "F6 enqueue real VenueConfigUpdater job");
+			const std::string job1 = nlohmann::json::parse(venueBody).at("jobId").get<std::string>();
+			Check(WaitUntil([&]() { return gInFlightDeviceEntered.load(); }),
+				  "F6 GW Configure must block in flight");
+
+			std::string j1Status;
+			std::uint64_t initialExpiry = 0, renewedExpiry = 0;
+			readJobFields(job1, j1Status, initialExpiry);
+			Check(WaitUntil([&]() { return Utils::Now() + 3 >= initialExpiry; },
+							std::chrono::milliseconds(5000)),
+				  "wait into delayed-renewal margin");
+			readJobFields(job1, j1Status, renewedExpiry);
+			std::vector<DurableJobRecord> claimed, exhausted;
+			Check(j1Status == "running" && renewedExpiry == initialExpiry &&
+					  StorageService()->JobsDB().ClaimExpiredJobs("owprov-replica-2", 6, 10, claimed) &&
+					  claimed.empty() && gConfigureCalls.load() == 1,
+				  "F6 replica-2 must not reclaim during delayed-renewal interval (no row lock)");
+
+			Check(WaitUntil([&]() {
+					  readJobFields(job1, j1Status, renewedExpiry);
+					  return renewedExpiry > initialExpiry;
+				  }, std::chrono::milliseconds(6000)) &&
+					  WaitUntil([&]() { return Utils::Now() > initialExpiry; },
+								std::chrono::milliseconds(8000)) &&
+					  StorageService()->JobsDB().ClaimExpiredJobs("owprov-replica-2", 6, 10, claimed) &&
+					  claimed.empty() && gConfigureCalls.load() == 1,
+				  "F6 heartbeat must renew lease and keep blocking replica-2 beyond original expiry");
+
+			gPauseInFlightDevice.store(false);
+			Check(WaitUntil([&]() {
+					  readJobFields(job1, j1Status, renewedExpiry);
+					  return j1Status == "completed";
+				  }) && gConfigureCalls.load() == 1,
+				  "F6 in-flight job1 must complete with only one Configure command");
+
+			JobController()->Stop();
+			gUseRealConfigUpdater = false;
+			const std::string job2 = MicroServiceCreateUUID();
+			std::vector<std::string> sns2{snF6};
+			DurableJobRecord created2;
+			std::string j2Status;
+			std::uint64_t j2Exp = 0;
+			bool ownership = false;
+			Check(StorageService()->JobsDB().CreateVenueJob(
+					  job2, "venue_config_update", f6V.info.id, std::nullopt, "pg-root",
+					  "owprov-replica-1", 3, 2, sns2, created2) == CreateJobStatus::Created,
+				  "seed F6 fast-recovery job2");
+			setLeaseExpiry(job2, Utils::Now() - 1);
+			Check(StorageService()->JobsDB().ClaimExpiredJobs("owprov-replica-2", 3, 10, claimed) &&
+					  claimed.size() == 1 && claimed[0].id == job2 &&
+					  claimed[0].attempt_count == 2 && claimed[0].lease_generation == 2 &&
+					  StorageService()->JobsDB().UpdateDeviceStatus(
+						  job2, "owprov-replica-1", 1, snF6, "succeeded", 3, ownership) &&
+					  !ownership,
+				  "F6 reclaim increments generation and rejects stale replica-1 write");
+			setLeaseExpiry(job2, Utils::Now() - 1);
+			Check(StorageService()->JobsDB().FailJobsWithExhaustedAttempts(exhausted) &&
+					  std::any_of(exhausted.begin(), exhausted.end(),
+								  [&](const DurableJobRecord &r) { return r.id == job2; }),
+				  "F6 bounded attempt exhaustion marks expired job2 failed");
+			readJobFields(job2, j2Status, j2Exp);
+			Check(j2Status == "failed", "F6 job2 status must be failed");
+		};
+
 		TestVenueUpgradeRuleLookupFailurePostgres(*jobCtrlCap);
+		testJobLeaseHeartbeatSafeguards();
 		std::cout << "[DeviceTypeCacheIntegration_test] PostgreSQL venue transfer locking handler tests passed.\n";
 	}
 
