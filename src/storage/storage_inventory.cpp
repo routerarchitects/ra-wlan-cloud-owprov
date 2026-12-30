@@ -205,8 +205,6 @@ namespace OpenWifi {
 			return true;
 		}
 
-		Logger().information("<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<");
-
 		try {
 			Poco::Data::Session Session = Pool_.get();
 			if (Session.isTransaction()) {
@@ -231,7 +229,7 @@ namespace OpenWifi {
 					"SELECT quote_ident(ns.nspname), "
 					"       COALESCE(i.indrelid = tbl_cls.oid "
 					"                AND i.indisunique AND i.indpred IS NULL "
-					"                AND i.indnkeyatts = 1 AND i.indnatts = 1 "
+					"                AND i.indnkeyatts = 1 "
 					"                AND am.amname = 'btree' "
 					"                AND opc.opcname = 'text_ops' AND opc.opcdefault "
 					"                AND a.attcollation = i.indcollation[0] "
