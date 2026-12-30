@@ -3,6 +3,7 @@
 -- Execution Prerequisite: Run once before deploying updated OWPROV instances.
 --                         Must execute OUTSIDE an explicit transaction block (CONCURRENTLY requirement).
 
+-- OWPROV_MIGRATION_STATEMENT
 -- 1. Audit check: detect if any duplicate canonical serial numbers exist before indexing
 DO $$
 DECLARE
@@ -22,10 +23,12 @@ BEGIN
     END IF;
 END $$;
 
+-- OWPROV_MIGRATION_STATEMENT
 -- 2. Controlled non-blocking index build outside transaction
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS inventory_serial_canonical_unique_idx
 ON inventory (lower(serialnumber));
 
+-- OWPROV_MIGRATION_STATEMENT
 -- 3. Post-verification: ensure the index exists and is marked valid by PostgreSQL
 DO $$
 DECLARE

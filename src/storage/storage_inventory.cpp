@@ -17,7 +17,10 @@
 #ifdef OWPROV_INVENTORY_TESTING
 #include <functional>
 #endif
+#include <optional>
 #include <set>
+#include <string_view>
+#include "inventory_serial_migration_sql.h"
 #include "Kafka_ProvUpdater.h"
 #include "RESTObjects/RESTAPI_SecurityObjects.h"
 #include "StorageService.h"
@@ -44,6 +47,56 @@ namespace OpenWifi {
 	namespace {
 		constexpr const char *kSerialCanonicalUniqueIndex = "inventory_serial_canonical_unique_idx";
 		constexpr const char *kCanonicalSerialExprSQL = "lower(serialnumber)";
+		constexpr std::string_view kMigrationStatementMarker = "-- OWPROV_MIGRATION_STATEMENT";
+		constexpr std::size_t kExpectedSerialMigrationStatements = 3;
+
+		std::string_view TrimAscii(std::string_view Text) {
+			const auto First = Text.find_first_not_of(" \t\r\n");
+			return First == std::string_view::npos
+				? std::string_view{}
+				: Text.substr(First, Text.find_last_not_of(" \t\r\n") - First + 1);
+		}
+
+		std::optional<std::vector<std::string>> SplitMarkedMigrationStatements(std::string_view Sql) {
+			std::vector<std::string> Statements;
+			std::string Current;
+			bool SawMarker = false;
+
+			auto Flush = [&]() -> bool {
+				auto Trimmed = TrimAscii(Current);
+				if (!Trimmed.empty() && Trimmed.back() == ';') {
+					Trimmed = TrimAscii(Trimmed.substr(0, Trimmed.size() - 1));
+				}
+				if (Trimmed.empty()) {
+					return false;
+				}
+				Statements.emplace_back(Trimmed);
+				Current.clear();
+				return true;
+			};
+
+			for (std::size_t Pos = 0; Pos <= Sql.size();) {
+				const auto End = Sql.find('\n', Pos);
+				const auto Line = Sql.substr(Pos, End - Pos);
+				if (TrimAscii(Line) == kMigrationStatementMarker) {
+					if (SawMarker && !Flush()) {
+						return std::nullopt;
+					}
+					SawMarker = true;
+				} else if (SawMarker) {
+					Current.append(Line).push_back('\n');
+				}
+				if (End == std::string_view::npos) {
+					break;
+				}
+				Pos = End + 1;
+			}
+
+			if (!SawMarker || !Flush() || Statements.size() != kExpectedSerialMigrationStatements) {
+				return std::nullopt;
+			}
+			return Statements;
+		}
 	} // namespace
 
 	static ORM::FieldVec InventoryDB_Fields{
@@ -152,83 +205,99 @@ namespace OpenWifi {
 			return true;
 		}
 
+		Logger().information("<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<");
+
 		try {
 			Poco::Data::Session Session = Pool_.get();
+			if (Session.isTransaction()) {
+				Logger().critical(fmt::format("InventoryDB: Cannot ensure unique index '{}' on '{}' while session has an active transaction.", kSerialCanonicalUniqueIndex, TableName_));
+				return false;
+			}
+
 			std::string UseTable = TableName_;
 			std::string UseIndex = kSerialCanonicalUniqueIndex;
 
-			// Verify via PostgreSQL catalogs that the required unique index exists, is valid,
-			// is not partial, has one key attribute, and covers lower(serialnumber).
-			auto VerifyIndex = [&]() -> bool {
-				bool Verified = false;
-				std::string VerifySQL = ConvertParams(
-					"SELECT true "
-					"FROM pg_index i "
-					"JOIN pg_class idx_cls ON idx_cls.oid = i.indexrelid "
-					"JOIN pg_class tbl_cls ON tbl_cls.oid = i.indrelid "
+			struct IndexState {
+				std::string QuotedSchema;
+				bool ExpectedDef = false;
+				bool Valid = false;
+			};
+
+			// Inspect via PostgreSQL catalogs using identical criteria for startup validation,
+			// invalid-index recovery, and post-operation verification.
+			auto InspectIndex = [&]() -> IndexState {
+				IndexState State;
+				std::string InspectSQL = ConvertParams(
+					"SELECT quote_ident(ns.nspname), "
+					"       COALESCE(i.indrelid = tbl_cls.oid "
+					"                AND i.indisunique AND i.indpred IS NULL "
+					"                AND i.indnkeyatts = 1 AND i.indnatts = 1 "
+					"                AND am.amname = 'btree' "
+					"                AND opc.opcname = 'text_ops' AND opc.opcdefault "
+					"                AND a.attcollation = i.indcollation[0] "
+					"                AND (COALESCE((to_jsonb(i.*) ->> 'indnullsnotdistinct')::boolean, false) = false) "
+					"                AND lower(replace(replace(pg_get_expr(i.indexprs, i.indrelid), ' ', ''), '\"', '')) "
+					"                    IN ('lower(serialnumber)', 'lower((serialnumber)::text)'), false), "
+					"       COALESCE(i.indisvalid, false) "
+					"FROM pg_class tbl_cls "
 					"JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace "
+					"JOIN pg_class idx_cls ON idx_cls.relnamespace = ns.oid "
+					"LEFT JOIN pg_index i ON i.indexrelid = idx_cls.oid "
+					"LEFT JOIN pg_am am ON am.oid = idx_cls.relam "
+					"LEFT JOIN pg_opclass opc ON opc.oid = i.indclass[0] "
+					"LEFT JOIN pg_attribute a ON a.attrelid = tbl_cls.oid "
+					"                        AND a.attname = 'serialnumber' "
+					"                        AND NOT a.attisdropped "
 					"WHERE tbl_cls.oid = to_regclass(?) "
-					"  AND idx_cls.oid = to_regclass(quote_ident(ns.nspname) || '.' || ?) "
-					"  AND idx_cls.relnamespace = tbl_cls.relnamespace "
-					"  AND i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indnkeyatts = 1 "
-					"  AND lower(replace(replace(pg_get_expr(i.indexprs, i.indrelid), ' ', ''), '\"', '')) "
-					"      IN ('lower(serialnumber)', 'lower((serialnumber)::text)')");
-				Session << VerifySQL,
-					Poco::Data::Keywords::into(Verified),
+					"  AND idx_cls.oid = to_regclass(quote_ident(ns.nspname) || '.' || ?)");
+				Session << InspectSQL,
+					Poco::Data::Keywords::into(State.QuotedSchema),
+					Poco::Data::Keywords::into(State.ExpectedDef),
+					Poco::Data::Keywords::into(State.Valid),
 					Poco::Data::Keywords::use(UseTable),
 					Poco::Data::Keywords::use(UseIndex),
 					Poco::Data::Keywords::now;
-				return Verified;
+				return State;
 			};
 
-			if (VerifyIndex()) {
-				return true;
-			}
-
-			std::string QuotedSchema;
-			bool IsExpectedDefinition = false;
-			bool IsValid = false;
-			std::string InspectSQL = ConvertParams(
-				"SELECT quote_ident(ns.nspname), "
-				"       COALESCE(i.indrelid = tbl_cls.oid "
-				"                AND i.indisunique AND i.indpred IS NULL AND i.indnkeyatts = 1 "
-				"                AND lower(replace(replace(pg_get_expr(i.indexprs, i.indrelid), ' ', ''), '\"', '')) "
-				"                    IN ('lower(serialnumber)', 'lower((serialnumber)::text)'), false), "
-				"       COALESCE(i.indisvalid, false) "
-				"FROM pg_class tbl_cls "
-				"JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace "
-				"JOIN pg_class idx_cls ON idx_cls.relnamespace = ns.oid "
-				"LEFT JOIN pg_index i ON i.indexrelid = idx_cls.oid "
-				"WHERE tbl_cls.oid = to_regclass(?) "
-				"  AND idx_cls.oid = to_regclass(quote_ident(ns.nspname) || '.' || ?)");
-			Session << InspectSQL,
-				Poco::Data::Keywords::into(QuotedSchema),
-				Poco::Data::Keywords::into(IsExpectedDefinition),
-				Poco::Data::Keywords::into(IsValid),
-				Poco::Data::Keywords::use(UseTable),
-				Poco::Data::Keywords::use(UseIndex),
-				Poco::Data::Keywords::now;
-
-			if (!QuotedSchema.empty()) {
-				if (!IsExpectedDefinition) {
+			auto State = InspectIndex();
+			if (!State.QuotedSchema.empty()) {
+				if (!State.ExpectedDef) {
 					Logger().critical(fmt::format("InventoryDB: PostgreSQL index '{}' on table '{}' exists with a conflicting definition and does not match the required unique index on '{}'.", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
 					return false;
 				}
-				if (IsValid) {
+				if (State.Valid) {
 					return true;
 				}
 
-				Logger().warning(fmt::format("InventoryDB: Dropping invalid PostgreSQL unique index '{}.{}' before rebuilding.", QuotedSchema, kSerialCanonicalUniqueIndex));
-				Session << fmt::format("DROP INDEX CONCURRENTLY IF EXISTS {}.{}", QuotedSchema, kSerialCanonicalUniqueIndex),
+				int ServerVersionNum = 0;
+				Session << "SELECT current_setting('server_version_num')::int",
+					Poco::Data::Keywords::into(ServerVersionNum),
 					Poco::Data::Keywords::now;
+				if (ServerVersionNum < 120000) {
+					Logger().critical(fmt::format("InventoryDB: Invalid PostgreSQL unique index '{}.{}' requires PostgreSQL 12+ for concurrent reindexing (detected server_version_num={}); recover the index manually before starting OWPROV.", State.QuotedSchema, kSerialCanonicalUniqueIndex, ServerVersionNum));
+					return false;
+				}
+
+				Logger().warning(fmt::format("InventoryDB: Reindexing invalid PostgreSQL unique index '{}.{}' concurrently.", State.QuotedSchema, kSerialCanonicalUniqueIndex));
+				Session << fmt::format("REINDEX INDEX CONCURRENTLY {}.{}", State.QuotedSchema, kSerialCanonicalUniqueIndex),
+					Poco::Data::Keywords::now;
+			} else {
+				const auto Statements = SplitMarkedMigrationStatements(StorageMigrations::InventorySerialCanonicalUniqueIdxSQL());
+				if (!Statements) {
+					Logger().critical(fmt::format("InventoryDB: Embedded migration for '{}' does not contain {} valid statement blocks.", kSerialCanonicalUniqueIndex, kExpectedSerialMigrationStatements));
+					return false;
+				}
+
+				Logger().information(fmt::format("InventoryDB: Executing SQL migration for missing PostgreSQL unique index '{}' on '{}'.", kSerialCanonicalUniqueIndex, TableName_));
+				for (const auto &Stmt : *Statements) {
+					Session << Stmt, Poco::Data::Keywords::now;
+				}
 			}
 
-			Logger().information(fmt::format("InventoryDB: Creating missing PostgreSQL unique index '{}' on '{}' ({}).", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
-			Session << fmt::format("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL),
-				Poco::Data::Keywords::now;
-
-			if (!VerifyIndex()) {
-				Logger().critical(fmt::format("InventoryDB: Created PostgreSQL unique index '{}' on '{}', but post-creation verification failed.", kSerialCanonicalUniqueIndex, TableName_));
+			State = InspectIndex();
+			if (State.QuotedSchema.empty() || !State.ExpectedDef || !State.Valid) {
+				Logger().critical(fmt::format("InventoryDB: Post-operation verification failed for unique index '{}' on '{}'.", kSerialCanonicalUniqueIndex, TableName_));
 				return false;
 			}
 

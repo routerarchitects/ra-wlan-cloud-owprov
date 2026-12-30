@@ -60,6 +60,7 @@ FROM build-base AS owprov-build
 
 ADD CMakeLists.txt build /owprov/
 ADD cmake /owprov/cmake
+ADD migrations /owprov/migrations
 ADD src /owprov/src
 ADD tests/framework_tests /owprov/tests/framework_tests
 ADD .git /owprov/.git
