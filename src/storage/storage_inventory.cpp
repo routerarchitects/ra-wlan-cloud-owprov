@@ -154,51 +154,93 @@ namespace OpenWifi {
 
 		try {
 			Poco::Data::Session Session = Pool_.get();
-
-			// Verify via PostgreSQL catalogs that the required unique index exists, is valid,
-			// is not partial, has one key attribute, and covers lower(serialnumber).
-			bool Verified = false;
-			std::string VerifySQL = ConvertParams(
-				"SELECT true "
-				"FROM pg_index i "
-				"JOIN pg_class idx_cls ON idx_cls.oid = i.indexrelid "
-				"JOIN pg_class tbl_cls ON tbl_cls.oid = i.indrelid "
-				"JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace "
-				"WHERE tbl_cls.oid = to_regclass(?) "
-				"  AND idx_cls.oid = to_regclass(quote_ident(ns.nspname) || '.' || ?) "
-				"  AND idx_cls.relnamespace = tbl_cls.relnamespace "
-				"  AND i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indnkeyatts = 1 "
-				"  AND lower(replace(replace(pg_get_expr(i.indexprs, i.indrelid), ' ', ''), '\"', '')) "
-				"      IN ('lower(serialnumber)', 'lower((serialnumber)::text)')");
 			std::string UseTable = TableName_;
 			std::string UseIndex = kSerialCanonicalUniqueIndex;
 
-			Session << VerifySQL,
-				Poco::Data::Keywords::into(Verified),
+			// Verify via PostgreSQL catalogs that the required unique index exists, is valid,
+			// is not partial, has one key attribute, and covers lower(serialnumber).
+			auto VerifyIndex = [&]() -> bool {
+				bool Verified = false;
+				std::string VerifySQL = ConvertParams(
+					"SELECT true "
+					"FROM pg_index i "
+					"JOIN pg_class idx_cls ON idx_cls.oid = i.indexrelid "
+					"JOIN pg_class tbl_cls ON tbl_cls.oid = i.indrelid "
+					"JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace "
+					"WHERE tbl_cls.oid = to_regclass(?) "
+					"  AND idx_cls.oid = to_regclass(quote_ident(ns.nspname) || '.' || ?) "
+					"  AND idx_cls.relnamespace = tbl_cls.relnamespace "
+					"  AND i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indnkeyatts = 1 "
+					"  AND lower(replace(replace(pg_get_expr(i.indexprs, i.indrelid), ' ', ''), '\"', '')) "
+					"      IN ('lower(serialnumber)', 'lower((serialnumber)::text)')");
+				Session << VerifySQL,
+					Poco::Data::Keywords::into(Verified),
+					Poco::Data::Keywords::use(UseTable),
+					Poco::Data::Keywords::use(UseIndex),
+					Poco::Data::Keywords::now;
+				return Verified;
+			};
+
+			if (VerifyIndex()) {
+				return true;
+			}
+
+			std::string QuotedSchema;
+			bool IsExpectedDefinition = false;
+			bool IsValid = false;
+			std::string InspectSQL = ConvertParams(
+				"SELECT quote_ident(ns.nspname), "
+				"       COALESCE(i.indrelid = tbl_cls.oid "
+				"                AND i.indisunique AND i.indpred IS NULL AND i.indnkeyatts = 1 "
+				"                AND lower(replace(replace(pg_get_expr(i.indexprs, i.indrelid), ' ', ''), '\"', '')) "
+				"                    IN ('lower(serialnumber)', 'lower((serialnumber)::text)'), false), "
+				"       COALESCE(i.indisvalid, false) "
+				"FROM pg_class tbl_cls "
+				"JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace "
+				"JOIN pg_class idx_cls ON idx_cls.relnamespace = ns.oid "
+				"LEFT JOIN pg_index i ON i.indexrelid = idx_cls.oid "
+				"WHERE tbl_cls.oid = to_regclass(?) "
+				"  AND idx_cls.oid = to_regclass(quote_ident(ns.nspname) || '.' || ?)");
+			Session << InspectSQL,
+				Poco::Data::Keywords::into(QuotedSchema),
+				Poco::Data::Keywords::into(IsExpectedDefinition),
+				Poco::Data::Keywords::into(IsValid),
 				Poco::Data::Keywords::use(UseTable),
 				Poco::Data::Keywords::use(UseIndex),
 				Poco::Data::Keywords::now;
 
-			if (!Verified) {
-				Logger().critical(fmt::format(
-					"InventoryDB: Required PostgreSQL unique index '{}' on table '{}' is missing or invalid. "
-					"Create the index through the controlled database migration before starting OWPROV: "
-					"'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({});'.",
-					kSerialCanonicalUniqueIndex, TableName_,
-					kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
+			if (!QuotedSchema.empty()) {
+				if (!IsExpectedDefinition) {
+					Logger().critical(fmt::format("InventoryDB: PostgreSQL index '{}' on table '{}' exists with a conflicting definition and does not match the required unique index on '{}'.", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
+					return false;
+				}
+				if (IsValid) {
+					return true;
+				}
+
+				Logger().warning(fmt::format("InventoryDB: Dropping invalid PostgreSQL unique index '{}.{}' before rebuilding.", QuotedSchema, kSerialCanonicalUniqueIndex));
+				Session << fmt::format("DROP INDEX CONCURRENTLY IF EXISTS {}.{}", QuotedSchema, kSerialCanonicalUniqueIndex),
+					Poco::Data::Keywords::now;
+			}
+
+			Logger().information(fmt::format("InventoryDB: Creating missing PostgreSQL unique index '{}' on '{}' ({}).", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
+			Session << fmt::format("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL),
+				Poco::Data::Keywords::now;
+
+			if (!VerifyIndex()) {
+				Logger().critical(fmt::format("InventoryDB: Created PostgreSQL unique index '{}' on '{}', but post-creation verification failed.", kSerialCanonicalUniqueIndex, TableName_));
 				return false;
 			}
 
 			return true;
+		} catch (const Poco::Exception &E) {
+			Logger().critical(fmt::format("InventoryDB: Failed to ensure unique index '{}' on '{}': {}", kSerialCanonicalUniqueIndex, TableName_, E.displayText()));
+			return false;
 		} catch (const std::exception &E) {
-			Logger().critical(fmt::format(
-				"InventoryDB: Failed to verify unique index '{}' on '{}': {}",
-				kSerialCanonicalUniqueIndex, TableName_, E.what()));
+			Logger().critical(fmt::format("InventoryDB: Failed to ensure unique index '{}' on '{}': {}", kSerialCanonicalUniqueIndex, TableName_, E.what()));
 			return false;
 		} catch (...) {
-			Logger().critical(fmt::format(
-				"InventoryDB: Failed to verify unique index '{}' on '{}': unknown exception",
-				kSerialCanonicalUniqueIndex, TableName_));
+			Logger().critical(fmt::format("InventoryDB: Failed to ensure unique index '{}' on '{}': unknown exception", kSerialCanonicalUniqueIndex, TableName_));
 			return false;
 		}
 	}
