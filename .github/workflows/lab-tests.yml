@@ -490,14 +490,6 @@ jobs:
             exit 1
           fi
 
-      # ── Execute pre-deployment database migration ────────────────────────────
-      - name: Execute pre-deployment database migration
-        run: |
-          set -euo pipefail
-          echo "Executing pre-deployment migration: inventory_serial_canonical_unique_idx..."
-          docker exec -i postgres psql -v ON_ERROR_STOP=1 -U owprov -d owprov < migrations/001_inventory_serial_canonical_unique_idx.sql
-          echo "Pre-deployment database migration completed successfully."
-
       - name: Test shared AuthCache across two OWPROV instances
         run: bash tests/lab_tests/auth_cache_test.sh
 

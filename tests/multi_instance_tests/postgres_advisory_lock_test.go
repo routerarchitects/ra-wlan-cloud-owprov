@@ -3,6 +3,7 @@ package multi_instance_tests
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 const (
@@ -726,4 +727,206 @@ func TestPostgresAdvisoryLock_Case6_TransientSessionInterruptionRecovery(t *test
 	}
 
 	t.Log("PASS: OWPROV recovered from interrupted dedicated session, reconnected, acquired lock, and completed startup cleanly.")
+}
+
+func TestInventorySerialUniqueIndexStartup(t *testing.T) {
+	owprovBin := getOwprovBin()
+	if _, err := os.Stat(owprovBin); os.IsNotExist(err) {
+		t.Skipf("OWPROV binary not found at %s. Skipping real binary test (set OWPROV_BIN to run).", owprovBin)
+	}
+
+	runOwprov := func(t *testing.T, tcDB string, portOffset int, expectSuccess bool) string {
+		t.Helper()
+		tmpDir, err := os.MkdirTemp("", "owprov_idx_*")
+		if err != nil {
+			t.Fatalf("Failed to create temp dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+		configPath := filepath.Join(tmpDir, "owprov.properties")
+		logPath := filepath.Join(tmpDir, "inst.log")
+		if err := writeTestConfig(configPath, tcDB, 30, 16100+portOffset, 17100+portOffset, 18100+portOffset); err != nil {
+			t.Fatalf("Failed to write config: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		cmd := exec.CommandContext(ctx, owprovBin, "--file="+configPath)
+		logFile, err := os.Create(logPath)
+		if err != nil {
+			t.Fatalf("Failed to create log file: %v", err)
+		}
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			t.Fatalf("Failed to start owprov: %v", err)
+		}
+		_ = logFile.Close()
+
+		waitDone := make(chan error, 1)
+		go func() {
+			defer close(waitDone)
+			waitDone <- cmd.Wait()
+		}()
+		defer func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-waitDone
+		}()
+
+		if expectSuccess {
+			deadline := time.Now().Add(35 * time.Second)
+			for time.Now().Before(deadline) {
+				select {
+				case err, ok := <-waitDone:
+					data, _ := os.ReadFile(logPath)
+					if ok {
+						t.Fatalf("OWPROV exited unexpectedly (%v). Log:\n%s", err, string(data))
+					}
+					t.Fatalf("OWPROV exited unexpectedly. Log:\n%s", string(data))
+				default:
+				}
+				data, _ := os.ReadFile(logPath)
+				if strings.Contains(string(data), "Database startup initialization complete") {
+					return string(data)
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			data, _ := os.ReadFile(logPath)
+			t.Fatalf("OWPROV timed out waiting for startup completion. Log:\n%s", string(data))
+		}
+
+		select {
+		case err := <-waitDone:
+			if err == nil {
+				data, _ := os.ReadFile(logPath)
+				t.Fatalf("Expected OWPROV startup to fail, but it exited 0. Log:\n%s", string(data))
+			}
+		case <-time.After(35 * time.Second):
+			data, _ := os.ReadFile(logPath)
+			t.Fatalf("Timed out waiting for OWPROV startup failure. Log:\n%s", string(data))
+		}
+		data, _ := os.ReadFile(logPath)
+		return string(data)
+	}
+
+	initInventorySchemaWithoutUniqueIdx := func(t *testing.T, tcDB string, portOffset int) *sql.DB {
+		t.Helper()
+		runOwprov(t, tcDB, portOffset, true)
+		db, err := sql.Open("postgres", getDBConnStr(tcDB))
+		if err != nil {
+			t.Fatalf("Failed to open DB: %v", err)
+		}
+		if _, err := db.Exec(`DROP INDEX IF EXISTS inventory_serial_canonical_unique_idx`); err != nil {
+			_ = db.Close()
+			t.Fatalf("Failed to drop initial unique index: %v", err)
+		}
+		return db
+	}
+
+	t.Run("AutoMigrationMissingIndexAndValidRestart", func(t *testing.T) {
+		tcDB := setupTestCaseDB(t, "inv_idx_missing")
+		db := initInventorySchemaWithoutUniqueIdx(t, tcDB, 10)
+		defer db.Close()
+
+		if _, err := db.Exec(`INSERT INTO inventory (id, name, serialNumber, modified) VALUES ('dev-1', 'dev-1', 'aabbcc112233', 100)`); err != nil {
+			t.Fatalf("Failed to seed inventory row: %v", err)
+		}
+
+		runOwprov(t, tcDB, 11, true)
+
+		var oidBefore int64
+		var isValid, isUnique bool
+		if err := db.QueryRow(`SELECT c.oid, i.indisvalid, i.indisunique FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'inventory_serial_canonical_unique_idx'`).Scan(&oidBefore, &isValid, &isUnique); err != nil || !isValid || !isUnique {
+			t.Fatalf("Expected valid unique index after auto-migration, got valid=%v unique=%v err=%v", isValid, isUnique, err)
+		}
+
+		_, dupErr := db.Exec(`INSERT INTO inventory (id, name, serialNumber, modified) VALUES ('dev-2', 'dev-2', 'AABBCC112233', 101)`)
+		var pqErr *pq.Error
+		if !errors.As(dupErr, &pqErr) || pqErr.Code != "23505" {
+			t.Fatalf("Expected PostgreSQL SQLSTATE 23505 on case-insensitive duplicate insert, got: %v", dupErr)
+		}
+
+		// Restarting with an already-valid index must succeed without rebuilding it.
+		restartLog := runOwprov(t, tcDB, 12, true)
+		if strings.Contains(restartLog, "Executing SQL migration") || strings.Contains(restartLog, "Reindexing invalid") {
+			t.Fatalf("Expected valid index not to be migrated or reindexed on restart. Log:\n%s", restartLog)
+		}
+		var oidAfter int64
+		if err := db.QueryRow(`SELECT oid FROM pg_class WHERE relname = 'inventory_serial_canonical_unique_idx'`).Scan(&oidAfter); err != nil || oidAfter != oidBefore {
+			t.Fatalf("Expected existing valid index OID %d to remain unchanged, got %d (err=%v)", oidBefore, oidAfter, err)
+		}
+	})
+
+	t.Run("InvalidIndexRecovery", func(t *testing.T) {
+		tcDB := setupTestCaseDB(t, "inv_idx_invalid")
+		db := initInventorySchemaWithoutUniqueIdx(t, tcDB, 20)
+		defer db.Close()
+
+		if _, err := db.Exec(`INSERT INTO inventory (id, name, serialNumber, modified) VALUES ('dev-1', 'dev-1', 'aabbcc112233', 100), ('dev-2', 'dev-2', 'AABBCC112233', 101)`); err != nil {
+			t.Fatalf("Failed to seed duplicate inventory rows: %v", err)
+		}
+		if _, err := db.Exec(`CREATE UNIQUE INDEX CONCURRENTLY inventory_serial_canonical_unique_idx ON inventory (lower(serialnumber))`); err == nil {
+			t.Fatalf("Expected concurrent unique index creation with duplicates to fail and leave invalid index")
+		}
+		if _, err := db.Exec(`DELETE FROM inventory WHERE id = 'dev-2'`); err != nil {
+			t.Fatalf("Failed to remove duplicate row: %v", err)
+		}
+
+		logOut := runOwprov(t, tcDB, 21, true)
+		if !strings.Contains(logOut, "Reindexing invalid PostgreSQL unique index") {
+			t.Fatalf("Expected concurrent reindex log, got:\n%s", logOut)
+		}
+
+		var isValid bool
+		if err := db.QueryRow(`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'inventory_serial_canonical_unique_idx'`).Scan(&isValid); err != nil || !isValid {
+			t.Fatalf("Expected recovered index to be valid, got valid=%v err=%v", isValid, err)
+		}
+	})
+
+	t.Run("ConflictingIndexRejected", func(t *testing.T) {
+		tcDB := setupTestCaseDB(t, "inv_idx_conflict")
+		db := initInventorySchemaWithoutUniqueIdx(t, tcDB, 30)
+		defer db.Close()
+
+		if _, err := db.Exec(`CREATE INDEX inventory_serial_canonical_unique_idx ON inventory (lower(serialnumber))`); err != nil {
+			t.Fatalf("Failed to seed conflicting non-unique index: %v", err)
+		}
+
+		logOut := runOwprov(t, tcDB, 31, false)
+		if !strings.Contains(logOut, "conflicting definition") {
+			t.Fatalf("Expected conflicting definition critical log, got:\n%s", logOut)
+		}
+
+		var isUnique bool
+		if err := db.QueryRow(`SELECT i.indisunique FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'inventory_serial_canonical_unique_idx'`).Scan(&isUnique); err != nil || isUnique {
+			t.Fatalf("Expected conflicting non-unique index to remain untouched, got unique=%v err=%v", isUnique, err)
+		}
+	})
+
+	t.Run("DuplicateDataRejected", func(t *testing.T) {
+		tcDB := setupTestCaseDB(t, "inv_idx_dup")
+		db := initInventorySchemaWithoutUniqueIdx(t, tcDB, 40)
+		defer db.Close()
+
+		if _, err := db.Exec(`INSERT INTO inventory (id, name, serialNumber, modified) VALUES ('dev-1', 'dev-1', 'aabbcc112233', 100), ('dev-2', 'dev-2', 'AABBCC112233', 101)`); err != nil {
+			t.Fatalf("Failed to seed duplicate rows: %v", err)
+		}
+
+		logOut := runOwprov(t, tcDB, 41, false)
+		if !strings.Contains(logOut, "duplicate canonical serial number") {
+			t.Fatalf("Expected duplicate canonical serial error in log, got:\n%s", logOut)
+		}
+
+		var idxCount, rowCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pg_class WHERE relname = 'inventory_serial_canonical_unique_idx'`).Scan(&idxCount); err != nil || idxCount != 0 {
+			t.Fatalf("Expected no index to be created when duplicates exist, got count=%d err=%v", idxCount, err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM inventory WHERE id IN ('dev-1', 'dev-2')`).Scan(&rowCount); err != nil || rowCount != 2 {
+			t.Fatalf("Expected existing duplicate rows to remain untouched, got rowCount=%d err=%v", rowCount, err)
+		}
+	})
 }
