@@ -15,6 +15,7 @@
 #include "storage/storage_contact.h"
 #include "storage/storage_entity.h"
 #include "storage/storage_inventory.h"
+#include "storage/storage_jobs.h"
 #include "storage/storage_location.h"
 #include "storage/storage_management_roles.h"
 #include "storage/storage_maps.h"
@@ -58,6 +59,7 @@ namespace OpenWifi {
         inline OpenWifi::LocationDB &LocationDB() { return *LocationDB_; };
         inline OpenWifi::ContactDB &ContactDB() { return *ContactDB_; };
         inline OpenWifi::InventoryDB &InventoryDB() { return *InventoryDB_; };
+        inline OpenWifi::JobsDB &JobsDB() { return *JobsDB_; };
         inline OpenWifi::ManagementRoleDB &RolesDB() { return *RolesDB_; };
         inline OpenWifi::ConfigurationDB &ConfigurationDB() { return *ConfigurationDB_; };
         inline OpenWifi::TagsDictionaryDB &TagsDictionaryDB() { return *TagsDictionaryDB_; };
@@ -131,6 +133,7 @@ namespace OpenWifi {
 		std::unique_ptr<OpenWifi::LocationDB> LocationDB_;
 		std::unique_ptr<OpenWifi::ContactDB> ContactDB_;
 		std::unique_ptr<OpenWifi::InventoryDB> InventoryDB_;
+		std::unique_ptr<OpenWifi::JobsDB> JobsDB_;
 		std::unique_ptr<OpenWifi::ManagementRoleDB> RolesDB_;
 		std::unique_ptr<OpenWifi::ConfigurationDB> ConfigurationDB_;
 		std::unique_ptr<OpenWifi::TagsDictionaryDB> TagsDictionaryDB_;

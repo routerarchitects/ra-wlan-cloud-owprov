@@ -64,6 +64,19 @@ components:
                 type: integer
               errorDetails:
                 type: string
+    VenueJobConflict:
+      description: A bulk operation is running on the source venue.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              ErrorCode:
+                type: integer
+              ErrorDescription:
+                type: string
+              ErrorDetails:
+                type: string
 
   schemas:
 
@@ -2612,6 +2625,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          $ref: '#/components/responses/VenueJobConflict'
     delete:
       tags:
         - Inventory
@@ -2634,6 +2649,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          $ref: '#/components/responses/VenueJobConflict'
 
   /configurationOverrides/{serialNumber}:
     get:
@@ -2932,6 +2949,20 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          description: >
+            Another venue bulk operation is already running for the requested venue.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ErrorCode:
+                    type: integer
+                  ErrorDescription:
+                    type: string
+                  ErrorDetails:
+                    type: string
     delete:
       tags:
         - Venues
@@ -4269,6 +4300,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          $ref: '#/components/responses/VenueJobConflict'
     post:
       summary: Create a subscriber device
       tags:
@@ -4300,6 +4333,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          $ref: '#/components/responses/VenueJobConflict'
     put:
       summary: Update a subscriber device
       tags:
@@ -4330,6 +4365,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         404:
           $ref: '#/components/responses/NotFound'
+        409:
+          $ref: '#/components/responses/VenueJobConflict'
 
   /subscriber:
     post:

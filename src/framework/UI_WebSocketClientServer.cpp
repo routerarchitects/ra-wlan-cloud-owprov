@@ -124,7 +124,7 @@ namespace OpenWifi {
 		std::lock_guard G(LocalMutex_);
 
 		for (const auto &Client : Clients_) {
-			if (Client.second->UserName_ == UserName) {
+			if (Client.second->UserName_ == UserName || (!Client.second->UserInfo_.userinfo.id.empty() && Client.second->UserInfo_.userinfo.id == UserName)) {
 				try {
 					if (!IsFiltered(id, *Client.second) && Client.second->Authenticated_) {
 						return Client.second->WS_->sendFrame(

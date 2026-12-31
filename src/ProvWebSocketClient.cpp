@@ -96,11 +96,54 @@ namespace OpenWifi {
 		Answer = SS.str();
 	}
 
-	void
-	ProvWebSocketClient::Processor(const Poco::JSON::Object::Ptr &O, std::string &Result,
-								   bool &Done,
-								   [[maybe_unused]] const SecurityObjects::UserInfo &UserInfo) {
+	void ProvWebSocketClient::ws_command_venue_job_status_sync(const Poco::JSON::Object::Ptr &O, const SecurityObjects::UserInfo &UserInfo, std::string &Answer) {
+		std::vector<JobStatusSummary> Summaries;
+		if (!UserInfo.id.empty() && O->isArray("jobIds")) {
+			if (const auto Arr = O->getArray("jobIds"); !Arr.isNull()) {
+				std::vector<std::string> JobIds;
+				JobIds.reserve(Arr->size());
+				for (const auto &Item : *Arr) {
+					if (!Item.isString())
+						continue;
+					if (auto Id = Item.convert<std::string>(); !Id.empty())
+						JobIds.push_back(std::move(Id));
+				}
+				if (!JobIds.empty())
+					StorageService()->JobsDB().GetJobsStatusForUser(UserInfo.id, JobIds, Summaries);
+			}
+		}
+
+		Poco::JSON::Array JobsArray;
+		for (const auto &S : Summaries) {
+			Poco::JSON::Object Entry;
+			Entry.set("jobId", S.id);
+			Entry.set("operation", S.type);
+			Entry.set("venueId", S.venue_id);
+			Entry.set("status", S.status);
+			Entry.set("succeededCount", S.succeeded_count);
+			Entry.set("failedCount", S.failed_count);
+			Entry.set("pendingCount", S.pending_count);
+			JobsArray.add(Entry);
+		}
+		Poco::JSON::Object Resp;
+		Resp.set("type", "venue_job_status");
+		Resp.set("jobs", JobsArray);
+		std::ostringstream SS;
+		Poco::JSON::Stringifier::stringify(Resp, SS);
+		Answer = SS.str();
+	}
+
+	void ProvWebSocketClient::Processor(const Poco::JSON::Object::Ptr &O, std::string &Result, bool &Done, const SecurityObjects::UserInfo &UserInfo) {
+		if (O.isNull())
+			return;
 		try {
+			std::string MsgType;
+			if (OpenWifi::RESTAPIHandler::AssignIfPresent(O, "type", MsgType) &&
+				MsgType == "venue_job_status_sync") {
+				Done = false;
+				ws_command_venue_job_status_sync(O, UserInfo, Result);
+				return;
+			}
 			if (O->has("command") && O->has("id")) {
 				auto id = (uint64_t)O->get("id");
 				std::string Answer;

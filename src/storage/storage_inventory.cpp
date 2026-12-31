@@ -756,11 +756,14 @@ namespace OpenWifi {
 
     bool InventoryDB::GetDevicesForVenue(const std::string &venue_uuid, std::vector<std::string> &devices) {
         try {
-            Iterate([&](const ProvObjects::InventoryTag &tag) {
+            if (Iterate([&](const ProvObjects::InventoryTag &tag) {
                 devices.push_back(tag.serialNumber);
                 return true;
-            }, fmt::format(" venue='{}' ", venue_uuid));
-            return true;
+            }, fmt::format(" venue='{}' ", venue_uuid), ORM::ReadErrors::Propagate)) {
+                return true;
+            }
+            devices.clear();
+            return false;
         } catch(const Poco::Exception &E) {
             Logger().log(E);
             return false;

@@ -66,169 +66,90 @@ namespace OpenWifi {
 
 	class VenueDeviceConfigUpdater : public Poco::Runnable {
 	  public:
-		VenueDeviceConfigUpdater(const std::string &UUID, const std::string &venue, Poco::Logger &L)
-			: uuid_(UUID), venue_(venue), Logger_(L) {}
+		VenueDeviceConfigUpdater(std::string Serial, Job &Parent) : SerialNumber(std::move(Serial)), parent_(Parent) {}
 
 		void run() final {
-			ProvObjects::InventoryTag Device;
-			started_ = true;
 			Utils::SetThreadName("venue-cfg");
-			if (StorageService()->InventoryDB().GetRecord("id", uuid_, Device)) {
-				SerialNumber = Device.serialNumber;
-				// std::cout << "Starting push for " << Device.serialNumber << std::endl;
-				Logger().debug(fmt::format("{}: Computing configuration.", Device.serialNumber));
-				auto DeviceConfig = std::make_shared<APConfig>(Device.serialNumber,
-															   Device.deviceType, Logger(), false);
-				auto Configuration = Poco::makeShared<Poco::JSON::Object>();
-				try {
-					if (DeviceConfig->Get(Configuration)) {
-						std::ostringstream OS;
-						Configuration->stringify(OS);
-						auto Response = Poco::makeShared<Poco::JSON::Object>();
-						poco_debug(Logger(),
-								   fmt::format("{}: Pushing configuration.", Device.serialNumber));
-						if (SDK::GW::Device::Configure(nullptr, Device.serialNumber, Configuration,
-													   Response)) {
-							Logger().debug(
-								fmt::format("{}: Configuration pushed.", Device.serialNumber));
-							poco_information(Logger(),
-											 fmt::format("{}: Updated.", Device.serialNumber));
-							// std::cout << Device.serialNumber << ": Updated" << std::endl;
-							updated_++;
-						} else {
-							poco_information(Logger(),
-											 fmt::format("{}: Not updated.", Device.serialNumber));
-							// std::cout << Device.serialNumber << ": Failed" << std::endl;
+			parent_.ExecuteDeviceTask(SerialNumber, [&]() -> std::optional<bool> {
+				ProvObjects::InventoryTag Device;
+				if (StorageService()->InventoryDB().GetRecord("serialNumber", SerialNumber, Device)) {
+					parent_.Logger().debug(fmt::format("{}: Computing configuration.", SerialNumber));
+					auto DeviceConfig = std::make_shared<APConfig>(Device.serialNumber, Device.deviceType, parent_.Logger(), false);
+					auto Configuration = Poco::makeShared<Poco::JSON::Object>();
+					try {
+						if (DeviceConfig->Get(Configuration)) {
+							if (parent_.ShouldStop())
+								return std::nullopt;
+							auto Response = Poco::makeShared<Poco::JSON::Object>();
+							poco_debug(parent_.Logger(), fmt::format("{}: Pushing configuration.", SerialNumber));
+							if (SDK::GW::Device::Configure(nullptr, SerialNumber, Configuration, Response)) {
+								parent_.Logger().debug(fmt::format("{}: Configuration pushed.", SerialNumber));
+								poco_information(parent_.Logger(), fmt::format("{}: Updated.", SerialNumber));
+								updated_++;
+								return true;
+							}
+							poco_information(parent_.Logger(), fmt::format("{}: Not updated.", SerialNumber));
 							failed_++;
+							return false;
 						}
-					} else {
-						poco_debug(Logger(),
-								   fmt::format("{}: Configuration is bad.", Device.serialNumber));
+						poco_debug(parent_.Logger(), fmt::format("{}: Configuration is bad.", SerialNumber));
 						bad_config_++;
-						// std::cout << Device.serialNumber << ": Bad config" << std::endl;
+						return false;
+					} catch (...) {
+						poco_debug(parent_.Logger(), fmt::format("{}: Configuration is bad (caused an exception).", SerialNumber));
+						bad_config_++;
+						return false;
 					}
-				} catch (...) {
-					poco_debug(Logger(),
-							   fmt::format("{}: Configuration is bad (caused an exception).",
-										   Device.serialNumber));
-					bad_config_++;
 				}
-			}
-			done_ = true;
-			// std::cout << "Done push for " << Device.serialNumber << std::endl;
+				failed_++;
+				return false;
+			});
 			Utils::SetThreadName("free");
 		}
 
 		uint64_t updated_ = 0, failed_ = 0, bad_config_ = 0;
-		bool started_ = false, done_ = false;
 		std::string SerialNumber;
 
 	  private:
-		std::string uuid_;
-		std::string venue_;
-		Poco::Logger &Logger_;
-		inline Poco::Logger &Logger() { return Logger_; }
+		Job &parent_;
 	};
 
 	class VenueConfigUpdater : public Job {
 	  public:
-		VenueConfigUpdater(const std::string &JobID, const std::string &name,
-						   const std::vector<std::string> &parameters, uint64_t when,
-						   const SecurityObjects::UserInfo &UI, Poco::Logger &L)
-			: Job(JobID, name, parameters, when, UI, L) {}
+		VenueConfigUpdater(const DurableJobRecord &Record, Poco::Logger &L) : Job(Record, "VenueConfigurationUpdater", L) {}
 
 		inline virtual void run() {
-			std::string VenueUUID_;
-
 			Utils::SetThreadName("venue-update");
-			VenueUUID_ = Parameter(0);
-
+			const auto Pending = PendingDevices();
 			ProvWebSocketNotifications::ConfigUpdateList_t N;
-
 			ProvObjects::Venue Venue;
 			uint64_t Updated = 0, Failed = 0, BadConfigs = 0;
-			if (StorageService()->VenueDB().GetRecord("id", VenueUUID_, Venue)) {
-
+			if (LoadTargetVenue(Venue)) {
 				N.content.title = fmt::format("Updating {} configurations", Venue.info.name);
 				N.content.jobId = JobId();
-
-				Poco::ThreadPool Pool_;
-				std::list<VenueDeviceConfigUpdater *> JobList;
-                std::vector<std::string> DeviceList;
-                StorageService()->InventoryDB().GetDevicesUUIDForVenue(Venue.info.id, DeviceList);
-				for (const auto &uuid : DeviceList) {
-					auto NewTask = new VenueDeviceConfigUpdater(uuid, Venue.info.name, Logger());
-					bool TaskAdded = false;
-					while (!TaskAdded) {
-						if (Pool_.available()) {
-							JobList.push_back(NewTask);
-							Pool_.start(*NewTask);
-							TaskAdded = true;
-							continue;
-						}
+				RunBoundedDevicePool<VenueDeviceConfigUpdater>(
+					Pending,
+					[&](const std::string &Sn) { return new VenueDeviceConfigUpdater(Sn, *this); },
+					[&](const VenueDeviceConfigUpdater &Task) {
+						Updated += Task.updated_;
+						Failed += Task.failed_;
+						BadConfigs += Task.bad_config_;
+						if (Task.updated_)
+							N.content.success.push_back(Task.SerialNumber);
+						else if (Task.failed_)
+							N.content.warning.push_back(Task.SerialNumber);
+						else
+							N.content.error.push_back(Task.SerialNumber);
+					});
+				N.content.details = fmt::format("Job {} Completed: {} updated, {} failed to update, {} bad configurations. ", JobId(), Updated, Failed, BadConfigs);
+				if (FinalizeDurableJob()) {
+					if (LeaseGeneration() == 1) {
+						ProvWebSocketNotifications::VenueConfigUpdateCompletion(RequestedBy(), N);
 					}
-
-					for (auto job_it = JobList.begin(); job_it != JobList.end();) {
-						VenueDeviceConfigUpdater *current_job = *job_it;
-						if (current_job != nullptr && current_job->done_) {
-							Updated += current_job->updated_;
-							Failed += current_job->failed_;
-							BadConfigs += current_job->bad_config_;
-							if (current_job->updated_) {
-								N.content.success.push_back(current_job->SerialNumber);
-							} else if (current_job->failed_) {
-								N.content.warning.push_back(current_job->SerialNumber);
-							} else {
-								N.content.error.push_back(current_job->SerialNumber);
-							}
-							job_it = JobList.erase(job_it);
-							delete current_job;
-						} else {
-							++job_it;
-						}
-					}
+					poco_information(Logger(), N.content.details);
 				}
-
-				poco_debug(Logger(), "Waiting for outstanding update threads to finish.");
-				Pool_.joinAll();
-				for (auto job_it = JobList.begin(); job_it != JobList.end();) {
-					VenueDeviceConfigUpdater *current_job = *job_it;
-					if (current_job != nullptr && current_job->done_) {
-						Updated += current_job->updated_;
-						Failed += current_job->failed_;
-						BadConfigs += current_job->bad_config_;
-						if (current_job->updated_) {
-							N.content.success.push_back(current_job->SerialNumber);
-						} else if (current_job->failed_) {
-							N.content.warning.push_back(current_job->SerialNumber);
-						} else {
-							N.content.error.push_back(current_job->SerialNumber);
-						}
-						job_it = JobList.erase(job_it);
-						delete current_job;
-					} else {
-						++job_it;
-					}
-				}
-
-				N.content.details = fmt::format(
-					"Job {} Completed: {} updated, {} failed to update, {} bad configurations. ",
-					JobId(), Updated, Failed, BadConfigs);
-
-			} else {
-				N.content.details = fmt::format("Venue {} no longer exists.", VenueUUID_);
-				poco_warning(Logger(), N.content.details);
 			}
-
-			// std::cout << N.content.details << std::endl;
-			ProvWebSocketNotifications::VenueConfigUpdateCompletion(UserInfo().email, N);
-			poco_information(
-				Logger(),
-				fmt::format(
-					"Job {} Completed: {} updated, {} failed to update , {} bad configurations.",
-					JobId(), Updated, Failed, BadConfigs));
 			Utils::SetThreadName("free");
-			Complete();
 		}
 	};
 

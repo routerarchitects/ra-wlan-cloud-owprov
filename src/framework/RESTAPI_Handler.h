@@ -121,7 +121,7 @@ namespace OpenWifi {
 					AuthorizationReadErrors_ = ORM::ReadErrors::Propagate;
 				}
 				std::string Reason;
-				if (!RoleIsAuthorized(RequestIn.getURI(), Request->getMethod(), Reason)) {
+				if (AlwaysAuthorize_ && !RoleIsAuthorized(RequestIn.getURI(), Request->getMethod(), Reason)) {
 					// AuthorizeSubscriberRequest may have already sent a 404 (uniform masking).
 					// Only send 403 if no response has been committed yet.
 					if (!Response->sent()) {
@@ -418,6 +418,16 @@ namespace OpenWifi {
 			PrepareResponse(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
 			Poco::JSON::Object ErrorObject;
 			ErrorObject.set("ErrorCode", 500);
+			ErrorObject.set("ErrorDetails", Request->getMethod());
+			ErrorObject.set("ErrorDescription", fmt::format("{}: {}", E.err_num, E.err_txt));
+			std::ostream &Answer = Response->send();
+			Poco::JSON::Stringifier::stringify(ErrorObject, Answer);
+		}
+
+		inline void Conflict(const OpenWifi::RESTAPI::Errors::msg &E) {
+			PrepareResponse(Poco::Net::HTTPResponse::HTTP_CONFLICT);
+			Poco::JSON::Object ErrorObject;
+			ErrorObject.set("ErrorCode", 409);
 			ErrorObject.set("ErrorDetails", Request->getMethod());
 			ErrorObject.set("ErrorDescription", fmt::format("{}: {}", E.err_num, E.err_txt));
 			std::ostream &Answer = Response->send();

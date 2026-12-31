@@ -1015,6 +1015,36 @@ namespace {
 			  "boundary-eligible device bb0000000030 must appear exactly once");
 	}
 
+	void TestGetDevicesForVenueErrorPropagation() {
+		ClearInventoryTable();
+		std::vector<std::string> serials;
+		Check(StorageService()->InventoryDB().GetDevicesForVenue("empty-venue-id", serials) &&
+				  serials.empty(),
+			  "empty venue must return true with empty serial list");
+
+		ProvObjects::InventoryTag tag;
+		tag.info.id = "venue-dev-1";
+		tag.info.name = "venue-dev-1";
+		tag.serialNumber = "cc0000000001";
+		tag.venue = "venue-read-test";
+		tag.deviceType = "edgecore_eap101";
+		tag.devClass = "any";
+		Check(StorageService()->InventoryDB().CreateRecord(tag), "create venue device");
+
+		serials.clear();
+		Check(StorageService()->InventoryDB().GetDevicesForVenue("venue-read-test", serials) &&
+				  serials == std::vector<std::string>{"cc0000000001"},
+			  "GetDevicesForVenue must return seeded venue device");
+
+		auto session = StorageService()->Pool().get();
+		session << "ALTER TABLE inventory RENAME TO inventory_unavailable", Poco::Data::Keywords::now;
+		const bool ok =
+			StorageService()->InventoryDB().GetDevicesForVenue("venue-read-test", serials);
+		session << "ALTER TABLE inventory_unavailable RENAME TO inventory", Poco::Data::Keywords::now;
+		Check(!ok && serials.empty(),
+			  "GetDevicesForVenue must return false and clear partial results on read failure");
+	}
+
 } // namespace
 
 int main() {
@@ -1034,6 +1064,7 @@ int main() {
 		TestInventoryQueryFailure();
 		TestSerialNumberSearch();
 		TestGetRRMDeviceList();
+		TestGetDevicesForVenueErrorPropagation();
 	} catch (const std::exception &e) {
 		std::cerr << "TEST FAILURE: " << e.what() << '\n';
 		exitCode = EXIT_FAILURE;

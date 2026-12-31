@@ -22,6 +22,9 @@ namespace OpenWifi {
 									   std::string &Answer);
 		void ws_command_subdevice_search(const Poco::JSON::Object::Ptr &O, bool &Done,
 										 std::string &Answer);
+		void ws_command_venue_job_status_sync(const Poco::JSON::Object::Ptr &O,
+											  const SecurityObjects::UserInfo &UserInfo,
+											  std::string &Answer);
 		std::string GoogleGeoCodeCall(const std::string &A);
 
 	  private:

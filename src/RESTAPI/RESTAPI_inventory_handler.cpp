@@ -168,6 +168,16 @@ namespace OpenWifi {
 				return BadRequest(RESTAPI::Errors::CouldNotBeDeleted,
 								  "Repair the inventory venue ownership before deleting this device.");
 			}
+			if (StorageService()->Type() == OpenWifi::DBType::pgsql && !deleted.venue.empty()) {
+				const auto TransferStatus = StorageService()->JobsDB().AuthorizeVenueTransfer(tx, deleted.venue, "");
+				if (TransferStatus == VenueTransferStatus::Conflict) {
+					(void)tx.Rollback();
+					return Conflict(RESTAPI::Errors::VenueTransferBlockedByRunningJob);
+				}
+				if (TransferStatus != VenueTransferStatus::Allowed) {
+					return InternalError(RESTAPI::Errors::CouldNotBeDeleted);
+				}
+			}
 
 			if (!DB_.DeleteRecord(tx, "id", deleted.info.id) ||
 				!DB_.CleanupAssociations(tx, deleted) ||
@@ -582,6 +592,17 @@ namespace OpenWifi {
 		if (!CreateMove(RawObject, "deviceConfiguration", &InventoryDB::RecordName::deviceConfiguration,
 						Existing, from, to, storage->ConfigurationDB(), &tx)) {
 			return BadRequest(RESTAPI::Errors::ConfigurationMustExist);
+		}
+		if (storage->Type() == OpenWifi::DBType::pgsql && before.venue != Existing.venue) {
+			const auto TransferStatus =
+				storage->JobsDB().AuthorizeVenueTransfer(tx, before.venue, Existing.venue);
+			if (TransferStatus == VenueTransferStatus::Conflict) {
+				(void)tx.Rollback();
+				return Conflict(RESTAPI::Errors::VenueTransferBlockedByRunningJob);
+			}
+			if (TransferStatus != VenueTransferStatus::Allowed) {
+				return InternalError(RESTAPI::Errors::RecordNotUpdated);
+			}
 		}
 		if (setSubscriber) {
 			Existing.subscriber = newSubscriber;
