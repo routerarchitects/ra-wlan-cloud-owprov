@@ -17,10 +17,7 @@
 #ifdef OWPROV_INVENTORY_TESTING
 #include <functional>
 #endif
-#include <optional>
 #include <set>
-#include <string_view>
-#include "inventory_serial_migration_sql.h"
 #include "Kafka_ProvUpdater.h"
 #include "RESTObjects/RESTAPI_SecurityObjects.h"
 #include "StorageService.h"
@@ -47,56 +44,6 @@ namespace OpenWifi {
 	namespace {
 		constexpr const char *kSerialCanonicalUniqueIndex = "inventory_serial_canonical_unique_idx";
 		constexpr const char *kCanonicalSerialExprSQL = "lower(serialnumber)";
-		constexpr std::string_view kMigrationStatementMarker = "-- OWPROV_MIGRATION_STATEMENT";
-		constexpr std::size_t kExpectedSerialMigrationStatements = 3;
-
-		std::string_view TrimAscii(std::string_view Text) {
-			const auto First = Text.find_first_not_of(" \t\r\n");
-			return First == std::string_view::npos
-				? std::string_view{}
-				: Text.substr(First, Text.find_last_not_of(" \t\r\n") - First + 1);
-		}
-
-		std::optional<std::vector<std::string>> SplitMarkedMigrationStatements(std::string_view Sql) {
-			std::vector<std::string> Statements;
-			std::string Current;
-			bool SawMarker = false;
-
-			auto Flush = [&]() -> bool {
-				auto Trimmed = TrimAscii(Current);
-				if (!Trimmed.empty() && Trimmed.back() == ';') {
-					Trimmed = TrimAscii(Trimmed.substr(0, Trimmed.size() - 1));
-				}
-				if (Trimmed.empty()) {
-					return false;
-				}
-				Statements.emplace_back(Trimmed);
-				Current.clear();
-				return true;
-			};
-
-			for (std::size_t Pos = 0; Pos <= Sql.size();) {
-				const auto End = Sql.find('\n', Pos);
-				const auto Line = Sql.substr(Pos, End - Pos);
-				if (TrimAscii(Line) == kMigrationStatementMarker) {
-					if (SawMarker && !Flush()) {
-						return std::nullopt;
-					}
-					SawMarker = true;
-				} else if (SawMarker) {
-					Current.append(Line).push_back('\n');
-				}
-				if (End == std::string_view::npos) {
-					break;
-				}
-				Pos = End + 1;
-			}
-
-			if (!SawMarker || !Flush() || Statements.size() != kExpectedSerialMigrationStatements) {
-				return std::nullopt;
-			}
-			return Statements;
-		}
 	} // namespace
 
 	static ORM::FieldVec InventoryDB_Fields{
@@ -281,16 +228,20 @@ namespace OpenWifi {
 				Session << fmt::format("REINDEX INDEX CONCURRENTLY {}.{}", State.QuotedSchema, kSerialCanonicalUniqueIndex),
 					Poco::Data::Keywords::now;
 			} else {
-				const auto Statements = SplitMarkedMigrationStatements(StorageMigrations::InventorySerialCanonicalUniqueIdxSQL());
-				if (!Statements) {
-					Logger().critical(fmt::format("InventoryDB: Embedded migration for '{}' does not contain {} valid statement blocks.", kSerialCanonicalUniqueIndex, kExpectedSerialMigrationStatements));
+				uint64_t DupCount = 0;
+				Session << fmt::format(
+					"SELECT COUNT(*) FROM (SELECT {} FROM {} WHERE serialnumber IS NOT NULL GROUP BY {} HAVING COUNT(*) > 1) sub",
+					kCanonicalSerialExprSQL, TableName_, kCanonicalSerialExprSQL),
+					Poco::Data::Keywords::into(DupCount),
+					Poco::Data::Keywords::now;
+				if (DupCount > 0) {
+					Logger().critical(fmt::format("InventoryDB: Cannot build unique index '{}' on '{}': {} duplicate canonical serial number groups detected. Please deduplicate records before starting OWPROV.", kSerialCanonicalUniqueIndex, TableName_, DupCount));
 					return false;
 				}
 
-				Logger().information(fmt::format("InventoryDB: Executing SQL migration for missing PostgreSQL unique index '{}' on '{}'.", kSerialCanonicalUniqueIndex, TableName_));
-				for (const auto &Stmt : *Statements) {
-					Session << Stmt, Poco::Data::Keywords::now;
-				}
+				Logger().information(fmt::format("InventoryDB: Creating missing PostgreSQL unique index '{}' on '{}' ({}).", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
+				Session << fmt::format("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL),
+					Poco::Data::Keywords::now;
 			}
 
 			State = InspectIndex();

@@ -852,7 +852,7 @@ func TestInventorySerialUniqueIndexStartup(t *testing.T) {
 
 		// Restarting with an already-valid index must succeed without rebuilding it.
 		restartLog := runOwprov(t, tcDB, 12, true)
-		if strings.Contains(restartLog, "Executing SQL migration") || strings.Contains(restartLog, "Reindexing invalid") {
+		if strings.Contains(restartLog, "Creating missing PostgreSQL unique index") || strings.Contains(restartLog, "Reindexing invalid") {
 			t.Fatalf("Expected valid index not to be migrated or reindexed on restart. Log:\n%s", restartLog)
 		}
 		var oidAfter int64

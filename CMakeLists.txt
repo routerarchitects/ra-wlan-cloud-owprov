@@ -59,19 +59,9 @@ else()
     add_definitions(-DUSE_POCO_REDIS=1)
 endif()
 
-include_directories(/usr/local/include /usr/local/opt/openssl/include src include/kafka /usr/local/opt/mysql-client/include ${CMAKE_CURRENT_BINARY_DIR}/generated)
+include_directories(/usr/local/include  /usr/local/opt/openssl/include src include/kafka /usr/local/opt/mysql-client/include)
 
 configure_file(src/ow_version.h.in ${PROJECT_SOURCE_DIR}/src/ow_version.h @ONLY)
-
-set(INVENTORY_SERIAL_MIGRATION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/migrations/001_inventory_serial_canonical_unique_idx.sql")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${INVENTORY_SERIAL_MIGRATION_FILE}")
-file(READ "${INVENTORY_SERIAL_MIGRATION_FILE}" INVENTORY_SERIAL_IDX_SQL_HEX HEX)
-if(INVENTORY_SERIAL_IDX_SQL_HEX STREQUAL "")
-    message(FATAL_ERROR "Missing or empty migration: ${INVENTORY_SERIAL_MIGRATION_FILE}")
-endif()
-string(REGEX REPLACE "(..)" "0x\\1," INVENTORY_SERIAL_IDX_SQL_BYTES "${INVENTORY_SERIAL_IDX_SQL_HEX}")
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/inventory_serial_migration_sql.h"
-    "#pragma once\n#include <string_view>\nnamespace OpenWifi::StorageMigrations {\ninline std::string_view InventorySerialCanonicalUniqueIdxSQL() {\n\tstatic constexpr unsigned char kSql[] = {${INVENTORY_SERIAL_IDX_SQL_BYTES}0x00};\n\treturn std::string_view(reinterpret_cast<const char *>(kSql), sizeof(kSql) - 1);\n}\n} // namespace OpenWifi::StorageMigrations\n")
 
 add_definitions(-DPOCO_LOG_DEBUG="1")
 
