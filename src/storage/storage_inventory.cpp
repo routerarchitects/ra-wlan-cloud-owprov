@@ -214,7 +214,29 @@ namespace OpenWifi {
 				if (State.Valid) {
 					return true;
 				}
+			}
 
+			uint64_t DupCount = 0;
+			Session << fmt::format(
+				"SELECT COUNT(*) FROM (SELECT {} FROM {} WHERE serialnumber IS NOT NULL GROUP BY {} HAVING COUNT(*) > 1) sub",
+				kCanonicalSerialExprSQL, TableName_, kCanonicalSerialExprSQL),
+				Poco::Data::Keywords::into(DupCount),
+				Poco::Data::Keywords::now;
+			if (DupCount > 0) {
+				std::string Conflicts;
+				Session << fmt::format(
+					"SELECT COALESCE(LEFT(string_agg(grp, '; '), 2048), '') FROM ("
+					"SELECT {} || ' (' || LEFT(string_agg(id || ':' || serialnumber, ', ' ORDER BY id), 512) || ')' AS grp "
+					"FROM {} WHERE serialnumber IS NOT NULL "
+					"GROUP BY {} HAVING COUNT(*) > 1 ORDER BY {} LIMIT 20) sub",
+					kCanonicalSerialExprSQL, TableName_, kCanonicalSerialExprSQL, kCanonicalSerialExprSQL),
+					Poco::Data::Keywords::into(Conflicts),
+					Poco::Data::Keywords::now;
+				Logger().critical(fmt::format("InventoryDB: Cannot build unique index '{}' on '{}': {} duplicate canonical serial number groups detected [{}]. Please deduplicate records before starting OWPROV.", kSerialCanonicalUniqueIndex, TableName_, DupCount, Conflicts));
+				return false;
+			}
+
+			if (!State.QuotedSchema.empty()) {
 				int ServerVersionNum = 0;
 				Session << "SELECT current_setting('server_version_num')::int",
 					Poco::Data::Keywords::into(ServerVersionNum),
@@ -228,17 +250,6 @@ namespace OpenWifi {
 				Session << fmt::format("REINDEX INDEX CONCURRENTLY {}.{}", State.QuotedSchema, kSerialCanonicalUniqueIndex),
 					Poco::Data::Keywords::now;
 			} else {
-				uint64_t DupCount = 0;
-				Session << fmt::format(
-					"SELECT COUNT(*) FROM (SELECT {} FROM {} WHERE serialnumber IS NOT NULL GROUP BY {} HAVING COUNT(*) > 1) sub",
-					kCanonicalSerialExprSQL, TableName_, kCanonicalSerialExprSQL),
-					Poco::Data::Keywords::into(DupCount),
-					Poco::Data::Keywords::now;
-				if (DupCount > 0) {
-					Logger().critical(fmt::format("InventoryDB: Cannot build unique index '{}' on '{}': {} duplicate canonical serial number groups detected. Please deduplicate records before starting OWPROV.", kSerialCanonicalUniqueIndex, TableName_, DupCount));
-					return false;
-				}
-
 				Logger().information(fmt::format("InventoryDB: Creating missing PostgreSQL unique index '{}' on '{}' ({}).", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
 				Session << fmt::format("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL),
 					Poco::Data::Keywords::now;

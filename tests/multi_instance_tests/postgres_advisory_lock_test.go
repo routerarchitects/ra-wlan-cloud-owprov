@@ -917,13 +917,52 @@ func TestInventorySerialUniqueIndexStartup(t *testing.T) {
 		}
 
 		logOut := runOwprov(t, tcDB, 41, false)
-		if !strings.Contains(logOut, "duplicate canonical serial number") {
-			t.Fatalf("Expected duplicate canonical serial error in log, got:\n%s", logOut)
+		if !strings.Contains(logOut, "duplicate canonical serial number") ||
+			!strings.Contains(logOut, "dev-1:aabbcc112233") ||
+			!strings.Contains(logOut, "dev-2:AABBCC112233") {
+			t.Fatalf("Expected duplicate canonical serial error with conflicting records in log, got:\n%s", logOut)
 		}
 
 		var idxCount, rowCount int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM pg_class WHERE relname = 'inventory_serial_canonical_unique_idx'`).Scan(&idxCount); err != nil || idxCount != 0 {
 			t.Fatalf("Expected no index to be created when duplicates exist, got count=%d err=%v", idxCount, err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM inventory WHERE id IN ('dev-1', 'dev-2')`).Scan(&rowCount); err != nil || rowCount != 2 {
+			t.Fatalf("Expected existing duplicate rows to remain untouched, got rowCount=%d err=%v", rowCount, err)
+		}
+	})
+
+	t.Run("InvalidIndexWithDuplicatesRejected", func(t *testing.T) {
+		tcDB := setupTestCaseDB(t, "inv_idx_invalid_dup")
+		db := initInventorySchemaWithoutUniqueIdx(t, tcDB, 50)
+		defer db.Close()
+
+		if _, err := db.Exec(`INSERT INTO inventory (id, name, serialNumber, modified) VALUES ('dev-1', 'dev-1', 'aabbcc112233', 100), ('dev-2', 'dev-2', 'AABBCC112233', 101)`); err != nil {
+			t.Fatalf("Failed to seed duplicate rows: %v", err)
+		}
+		if _, err := db.Exec(`CREATE UNIQUE INDEX CONCURRENTLY inventory_serial_canonical_unique_idx ON inventory (lower(serialnumber))`); err == nil {
+			t.Fatalf("Expected concurrent unique index creation with duplicates to fail and leave invalid index")
+		}
+
+		for attempt := 1; attempt <= 2; attempt++ {
+			logOut := runOwprov(t, tcDB, 50+attempt, false)
+			if !strings.Contains(logOut, "duplicate canonical serial number") ||
+				!strings.Contains(logOut, "dev-1:aabbcc112233") ||
+				!strings.Contains(logOut, "dev-2:AABBCC112233") {
+				t.Fatalf("Attempt %d: expected duplicate conflict details in log, got:\n%s", attempt, logOut)
+			}
+			if strings.Contains(logOut, "Reindexing invalid") {
+				t.Fatalf("Attempt %d: expected reindex to be skipped while duplicates exist, got:\n%s", attempt, logOut)
+			}
+		}
+
+		var idxCount, rowCount int
+		var isValid bool
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pg_class WHERE relname LIKE 'inventory_serial_canonical_unique_idx%'`).Scan(&idxCount); err != nil || idxCount != 1 {
+			t.Fatalf("Expected no extra temporary invalid indexes across restarts, got count=%d err=%v", idxCount, err)
+		}
+		if err := db.QueryRow(`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'inventory_serial_canonical_unique_idx'`).Scan(&isValid); err != nil || isValid {
+			t.Fatalf("Expected original index to remain invalid, got valid=%v err=%v", isValid, err)
 		}
 		if err := db.QueryRow(`SELECT COUNT(*) FROM inventory WHERE id IN ('dev-1', 'dev-2')`).Scan(&rowCount); err != nil || rowCount != 2 {
 			t.Fatalf("Expected existing duplicate rows to remain untouched, got rowCount=%d err=%v", rowCount, err)
