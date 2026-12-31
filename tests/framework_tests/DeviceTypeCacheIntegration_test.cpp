@@ -70,7 +70,8 @@ namespace {
 	bool gUsePostgresStorage = false;
 	std::string gPgHost, gPgPort = "5432", gPgUser = "postgres", gPgPassword = "postgres",
 						 gPgDatabase = "owprov_test", gLimitedUserId;
-	std::optional<std::string> gTestLeaseDurationStr, gTestHeartbeatStr;
+	std::optional<std::string> gTestLeaseDurationStr, gTestHeartbeatStr,
+		gTestScanIntervalStr, gTestMaxAttemptsStr;
 	std::atomic<int> gConfigureCalls{0}, gSetOwnerShipCalls{0}, gSetSubscriberCalls{0},
 		gActiveTestJobs{0}, gStartedTestJobs{0}, gUpgradeCalls{0}, gFirmwareRequests{0},
 		gFwUpgradeCompletions{0};
@@ -109,6 +110,10 @@ namespace OpenWifi {
 			return *gTestLeaseDurationStr;
 		if (Key == "job.heartbeat.interval" && gTestHeartbeatStr.has_value())
 			return *gTestHeartbeatStr;
+		if (Key == "job.scan.interval" && gTestScanIntervalStr.has_value())
+			return *gTestScanIntervalStr;
+		if (Key == "job.max.attempts" && gTestMaxAttemptsStr.has_value())
+			return *gTestMaxAttemptsStr;
 		return DefaultValue;
 	}
 
@@ -902,6 +907,18 @@ namespace {
 	};
 
 	void TestVenueUpgradeRuleLookupFailurePostgres(CaptureChannel &ctrlCap) {
+		struct ScanGuard {
+			ScanGuard() {
+				JobController()->Stop();
+				gTestScanIntervalStr = "1";
+				JobController()->Start();
+			}
+			~ScanGuard() {
+				JobController()->Stop();
+				gTestScanIntervalStr.reset();
+				JobController()->Start();
+			}
+		} scanGuard;
 		struct JobSummary {
 			std::string status, revision;
 			std::uint32_t attempt_count = 0;
@@ -1616,6 +1633,7 @@ namespace {
 				~Guard() {
 					gPauseInFlightDevice = false;
 					gInFlightDeviceEntered = false;
+					gPauseTestJobs = false;
 					JobController()->Stop();
 					gUseRealConfigUpdater = false;
 					gTestLeaseDurationStr.reset();
@@ -1779,8 +1797,194 @@ namespace {
 			Check(j2Status == "failed", "F6 job2 status must be failed");
 		};
 
+		auto testJobScanAndAttemptConfigSafeguards = [&]() {
+			struct Guard {
+				~Guard() {
+					gPauseInFlightDevice = false;
+					gInFlightDeviceEntered = false;
+					gPauseTestJobs = false;
+					JobController()->Stop();
+					gUseRealConfigUpdater = false;
+					gTestScanIntervalStr.reset();
+					gTestMaxAttemptsStr.reset();
+					JobController::SetTimingOverridesForTesting(0, 0);
+				}
+			} guard;
+			auto readJobRow = [&](std::string jid, std::string &st, std::string &owner,
+								  std::uint32_t &att, std::uint32_t &maxAtt, std::uint64_t &gen) {
+				Poco::Data::Session s = StorageService()->Pool().get();
+				s << "SELECT status, owner_instance, attempt_count, max_attempts, lease_generation "
+					 "FROM jobs WHERE id = $1",
+					Poco::Data::Keywords::into(st), Poco::Data::Keywords::into(owner),
+					Poco::Data::Keywords::into(att), Poco::Data::Keywords::into(maxAtt),
+					Poco::Data::Keywords::into(gen), Poco::Data::Keywords::use(jid),
+					Poco::Data::Keywords::now;
+			};
+
+			JobController()->Stop();
+			gTestScanIntervalStr.reset();
+			gTestMaxAttemptsStr.reset();
+			Check(JobController::ScanIntervalSeconds() == 30 && JobController::MaxAttempts() == 3,
+				  "F8 missing settings must retain 30s scan interval and 3 attempts");
+
+			const struct { const char *v; std::uint64_t exp; } scanCases[] = {
+				{"", 30},    {"   ", 30}, {"abc", 30},   {"0", 30},
+				{"-1", 30},  {"-5", 30},  {"1", 1},      {"15", 15},
+				{"86400", 86400}, {"86401", 30},
+				{"9223372036854775808", 30}, {"99999999999999999999", 30},
+			};
+			for (const auto &c : scanCases) {
+				gTestScanIntervalStr = c.v;
+				Check(JobController::ScanIntervalSeconds() == c.exp,
+					  "F8 scan interval mismatch for '" + std::string(c.v) + "'");
+			}
+			const struct { const char *v; std::uint32_t exp; } attemptCases[] = {
+				{"", 3},     {"   ", 3},  {"abc", 3},    {"0", 3},
+				{"-1", 3},   {"1", 1},    {"5", 5},      {"100", 100},
+				{"101", 3},  {"2147483648", 3}, {"4294967296", 3},
+				{"9223372036854775808", 3}, {"99999999999999999999", 3},
+			};
+			for (const auto &c : attemptCases) {
+				gTestMaxAttemptsStr = c.v;
+				Check(JobController::MaxAttempts() == c.exp,
+					  "F8 max attempts mismatch for '" + std::string(c.v) + "'");
+			}
+
+			gTestScanIntervalStr = "-1";
+			gTestMaxAttemptsStr = "4294967296";
+			JobController()->Start();
+			JobController()->Stop();
+			Check(jobCtrlCap->containsAll({"job.scan.interval", "'-1'", "30"}) &&
+					  jobCtrlCap->containsAll({"job.max.attempts", "'4294967296'", "3"}),
+				  "F8 diagnostics must identify invalid key, supplied value, and fallback");
+
+			ProvObjects::DeviceConfiguration f8Cfg;
+			f8Cfg.info.id = MicroServiceCreateUUID();
+			f8Cfg.info.name = "f8-cfg";
+			f8Cfg.deviceTypes = {"edgecore_eap101"};
+			f8Cfg.configuration.push_back(ProvObjects::DeviceConfigurationElement{
+				.name = "unit", .description = "f8", .weight = 1,
+				.configuration = R"({"unit":{"timezone":"UTC"}})"});
+			Check(StorageService()->ConfigurationDB().CreateRecord(f8Cfg), "seed F8 config");
+			ProvObjects::Venue f8V;
+			f8V.info.id = MicroServiceCreateUUID();
+			f8V.info.name = "f8-ven";
+			f8V.entity = ent.info.id;
+			f8V.deviceRules.rrm = "inherit";
+			Check(StorageService()->VenueDB().CreateRecord(f8V), "seed F8 venue");
+			const std::string snDone = "ff0800000001", snPend = "ff0800000002";
+			for (const auto &sn : {snDone, snPend}) {
+				ProvObjects::InventoryTag inv;
+				inv.info.id = MicroServiceCreateUUID();
+				inv.info.name = sn;
+				inv.serialNumber = sn;
+				inv.deviceType = "edgecore_eap101";
+				inv.devClass = "any";
+				inv.venue = f8V.info.id;
+				inv.deviceConfiguration = {f8Cfg.info.id};
+				inv.deviceRules.rrm = "inherit";
+				Check(StorageService()->InventoryDB().CreateRecord(inv), "seed F8 device " + sn);
+			}
+
+			// Invalid scan interval (-1) falls back to 30s -> controller scan loop still reclaims and processes only pending
+			gTestMaxAttemptsStr.reset();
+			gTestScanIntervalStr = "-1";
+			const std::string jobAc4 = MicroServiceCreateUUID();
+			std::vector<std::string> ac4Sns;
+			DurableJobRecord ac4Created;
+			bool ownership = false;
+			Check(StorageService()->JobsDB().CreateVenueJob(
+					  jobAc4, "venue_config_update", f8V.info.id, std::nullopt, "pg-root",
+					  "crashed-replica-old", 60, JobController::MaxAttempts(), ac4Sns, ac4Created) ==
+					  CreateJobStatus::Created &&
+					  StorageService()->JobsDB().UpdateDeviceStatus(
+						  jobAc4, "crashed-replica-old", 1, snDone, "succeeded", 60, ownership) &&
+					  ownership,
+				  "seed F8 AC4 partially completed job");
+			ExpireJobLease(jobAc4);
+
+			gConfigureCalls.store(0);
+			gPauseInFlightDevice.store(false);
+			gUseRealConfigUpdater = true;
+			JobController()->SetJobFactory(CreateTestJob);
+			JobController::SetTimingOverridesForTesting(3, 1);
+			Check(JobController()->Start() == 0, "start JobController with invalid scan interval");
+			std::string st, owner;
+			std::uint32_t att = 0, maxAtt = 0;
+			std::uint64_t gen = 0;
+			Check(WaitUntil([&]() {
+					  readJobRow(jobAc4, st, owner, att, maxAtt, gen);
+					  return st == "completed";
+				  }, std::chrono::milliseconds(5000)) &&
+					  owner == "owprov-test" && att == 2 && gen == 2 &&
+					  gConfigureCalls.load() == 1 &&
+					  nlohmann::json::parse(ReadJobDevicesJson(jobAc4)).at(snDone) == "succeeded",
+				  "F8 invalid scan interval must reclaim via scan loop and process only pending");
+			JobController()->Stop();
+
+			// Persisted effective max_attempts=1: exhaustion marks failed with no extra dispatch and releases venue
+			gTestMaxAttemptsStr = "1";
+			gTestScanIntervalStr = "1";
+			gUseRealConfigUpdater = false;
+			gPauseTestJobs.store(true);
+			gStartedTestJobs.store(0);
+			Check(JobController()->Start() == 0, "start JobController with max_attempts=1");
+			std::string ac5Body;
+			Check(InvokeHandler<RESTAPI_venue_handler>(
+					  Poco::Net::HTTPRequest::HTTP_PUT,
+					  "/api/v1/venue/" + f8V.info.id + "?updateAllDevices=true",
+					  {{"uuid", f8V.info.id}, {"updateAllDevices", "true"}}, "{}",
+					  &ac5Body, "pg-root-token") == Poco::Net::HTTPResponse::HTTP_OK,
+				  "enqueue F8 AC5 job");
+			const std::string jobAc5 = nlohmann::json::parse(ac5Body).at("jobId").get<std::string>();
+			readJobRow(jobAc5, st, owner, att, maxAtt, gen);
+			Check(maxAtt == 1, "F8 effective max_attempts=1 must persist for new job");
+			Check(WaitUntil([&]() { return gStartedTestJobs.load() >= 1; }),
+				  "F8 AC5 initial attempt must start before simulated crash");
+			JobController()->Stop();
+			gPauseTestJobs.store(false);
+			const int startsBeforeExhaustion = gStartedTestJobs.load();
+			ExpireJobLease(jobAc5);
+
+			gUseRealConfigUpdater = true;
+			gConfigureCalls.store(0);
+			Check(JobController()->Start() == 0, "restart JobController to scan exhausted job");
+			Check(WaitUntil([&]() {
+					  readJobRow(jobAc5, st, owner, att, maxAtt, gen);
+					  return st == "failed";
+				  }, std::chrono::milliseconds(5000)) &&
+					  gStartedTestJobs.load() == startsBeforeExhaustion &&
+					  gConfigureCalls.load() == 0,
+				  "F8 exhaustion scan must fail job without another dispatch");
+
+			Check(InvokeHandler<RESTAPI_inventory_handler>(
+					  Poco::Net::HTTPRequest::HTTP_PUT, "/api/v1/inventory/" + snDone,
+					  {{"serialnumber", snDone}},
+					  nlohmann::json({{"serialNumber", snDone}, {"venue", venueB}, {"devClass", "any"}}).dump(),
+					  nullptr, "pg-root-token") == Poco::Net::HTTPResponse::HTTP_OK,
+				  "F8 exhausted job must release venue for outbound transfer");
+			JobController()->Stop();
+			gTestMaxAttemptsStr = "4294967296";
+			Check(JobController()->Start() == 0, "restart JobController with invalid max_attempts");
+			std::string nextAc5Body;
+			Check(InvokeHandler<RESTAPI_venue_handler>(
+					  Poco::Net::HTTPRequest::HTTP_PUT,
+					  "/api/v1/venue/" + f8V.info.id + "?updateAllDevices=true",
+					  {{"uuid", f8V.info.id}, {"updateAllDevices", "true"}}, "{}",
+					  &nextAc5Body, "pg-root-token") == Poco::Net::HTTPResponse::HTTP_OK,
+				  "F8 exhausted job must release venue for a new job");
+			const std::string nextJobAc5 = nlohmann::json::parse(nextAc5Body).at("jobId").get<std::string>();
+			Check(WaitUntil([&]() {
+					  readJobRow(nextJobAc5, st, owner, att, maxAtt, gen);
+					  return st == "completed";
+				  }, std::chrono::milliseconds(5000)) &&
+					  maxAtt == 3,
+				  "F8 follow-up job on released venue must persist fallback max_attempts=3 and complete");
+		};
+
 		TestVenueUpgradeRuleLookupFailurePostgres(*jobCtrlCap);
 		testJobLeaseHeartbeatSafeguards();
+		testJobScanAndAttemptConfigSafeguards();
 		std::cout << "[DeviceTypeCacheIntegration_test] PostgreSQL venue transfer locking handler tests passed.\n";
 	}
 

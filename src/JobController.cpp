@@ -51,6 +51,12 @@ namespace OpenWifi {
 		constexpr std::uint64_t kDefaultHeartbeatSec = 30;
 		constexpr std::uint64_t kMinProductionLeaseSec = 90; // 60s max OWGW timeout + 30s margin
 		constexpr std::uint64_t kMaxProductionLeaseSec = 86400; // 24h cap prevents epoch/chrono overflow
+		constexpr std::uint32_t kDefaultMaxAttempts = 3;
+		constexpr std::uint32_t kMinMaxAttempts = 1;
+		constexpr std::uint32_t kMaxMaxAttempts = 100; // total attempts; fits PostgreSQL INTEGER & uint32_t
+		constexpr std::uint64_t kDefaultScanIntervalSec = 30;
+		constexpr std::uint64_t kMinScanIntervalSec = 1;
+		constexpr std::uint64_t kMaxScanIntervalSec = 86400; // 24h cap prevents scheduler overflow
 		std::atomic<std::uint64_t> gTestLeaseOverrideSec{0}, gTestHeartbeatOverrideSec{0};
 
 		std::uint64_t LeaseSafetyMarginSeconds(std::uint64_t LeaseDurationSec) {
@@ -63,14 +69,30 @@ namespace OpenWifi {
 			return std::min(std::max<std::uint64_t>(1, LeaseSec / 3), SafetyBound);
 		}
 
-		std::uint64_t ReadConfigSeconds(const char *Key, std::uint64_t DefaultValue,
-										std::string *RawText = nullptr) {
-			const auto Text = Poco::trim(MicroServiceConfigGetString(Key, std::to_string(DefaultValue)));
+		std::uint64_t ReadPositiveConfigValue(const char *Key, std::uint64_t DefaultValue,
+											  std::string *RawText = nullptr) {
+			try {
+				const auto Text = Poco::trim(MicroServiceConfigGetString(Key, std::to_string(DefaultValue)));
+				if (RawText) *RawText = Text;
+				Poco::Int64 Parsed = 0;
+				return Poco::NumberParser::tryParse64(Text, Parsed) && Parsed > 0
+						   ? static_cast<std::uint64_t>(Parsed)
+						   : 0;
+			} catch (...) {
+				if (RawText) RawText->clear();
+				return 0;
+			}
+		}
+
+		std::uint64_t ReadBoundedOrDefault(const char *Key, std::uint64_t DefaultValue,
+										   std::uint64_t MinValue, std::uint64_t MaxValue,
+										   std::string *RawText = nullptr, bool *Valid = nullptr) {
+			std::string Text;
+			const auto Parsed = ReadPositiveConfigValue(Key, DefaultValue, &Text);
 			if (RawText) *RawText = Text;
-			Poco::Int64 Parsed = 0;
-			return Poco::NumberParser::tryParse64(Text, Parsed) && Parsed > 0
-					   ? static_cast<std::uint64_t>(Parsed)
-					   : 0;
+			const bool Ok = (Parsed >= MinValue && Parsed <= MaxValue);
+			if (Valid) *Valid = Ok;
+			return Ok ? Parsed : DefaultValue;
 		}
 	} // namespace
 
@@ -151,7 +173,7 @@ namespace OpenWifi {
 	std::uint64_t JobController::LeaseDurationSeconds() {
 		if (const auto Override = gTestLeaseOverrideSec.load(std::memory_order_relaxed); Override > 0)
 			return Override;
-		return std::clamp(ReadConfigSeconds("job.lease.duration", kDefaultLeaseSec),
+		return std::clamp(ReadPositiveConfigValue("job.lease.duration", kDefaultLeaseSec),
 						  kMinProductionLeaseSec, kMaxProductionLeaseSec);
 	}
 
@@ -161,16 +183,18 @@ namespace OpenWifi {
 		const auto SafetyBound = LeaseSec > Margin + 1 ? (LeaseSec - Margin - 1) : std::uint64_t{1};
 		if (const auto Override = gTestHeartbeatOverrideSec.load(std::memory_order_relaxed); Override > 0)
 			return std::min(Override, SafetyBound);
-		const auto Raw = ReadConfigSeconds("job.heartbeat.interval", kDefaultHeartbeatSec);
+		const auto Raw = ReadPositiveConfigValue("job.heartbeat.interval", kDefaultHeartbeatSec);
 		return Raw == 0 ? 1 : std::min(Raw, MaxHeartbeatSeconds(LeaseSec));
 	}
 
 	std::uint32_t JobController::MaxAttempts() {
-		return static_cast<std::uint32_t>(std::max<std::uint64_t>(1, MicroServiceConfigGetInt("job.max.attempts", 3)));
+		return static_cast<std::uint32_t>(ReadBoundedOrDefault(
+			"job.max.attempts", kDefaultMaxAttempts, kMinMaxAttempts, kMaxMaxAttempts));
 	}
 
 	std::uint64_t JobController::ScanIntervalSeconds() {
-		return std::max<std::uint64_t>(1, MicroServiceConfigGetInt("job.scan.interval", 30));
+		return ReadBoundedOrDefault("job.scan.interval", kDefaultScanIntervalSec,
+									kMinScanIntervalSec, kMaxScanIntervalSec);
 	}
 
 	int JobController::Start() {
@@ -179,19 +203,32 @@ namespace OpenWifi {
 		const auto EffectiveHeartbeat = HeartbeatIntervalSeconds();
 		const auto MaxHeartbeat = MaxHeartbeatSeconds(EffectiveLease);
 
-		std::string RawLeaseText, RawHbText;
-		const auto RawLease = ReadConfigSeconds("job.lease.duration", kDefaultLeaseSec, &RawLeaseText);
+		std::string RawLeaseText, RawHbText, RawAttemptsText, RawScanText;
+		const auto RawLease = ReadPositiveConfigValue("job.lease.duration", kDefaultLeaseSec, &RawLeaseText);
 		if (gTestLeaseOverrideSec.load(std::memory_order_relaxed) == 0 &&
 			(RawLease < kMinProductionLeaseSec || RawLease > kMaxProductionLeaseSec)) {
 			poco_warning(Logger(), fmt::format("Clamped unsafe job.lease.duration='{}' to {}s (valid [{}, {}]s).",
 											   RawLeaseText, EffectiveLease, kMinProductionLeaseSec,
 											   kMaxProductionLeaseSec));
 		}
-		const auto RawHb = ReadConfigSeconds("job.heartbeat.interval", kDefaultHeartbeatSec, &RawHbText);
+		const auto RawHb = ReadPositiveConfigValue("job.heartbeat.interval", kDefaultHeartbeatSec, &RawHbText);
 		if (gTestHeartbeatOverrideSec.load(std::memory_order_relaxed) == 0 &&
 			(RawHb == 0 || RawHb > MaxHeartbeat)) {
 			poco_warning(Logger(), fmt::format("Clamped unsafe job.heartbeat.interval='{}' to {}s (valid [1, {}]s).",
 											   RawHbText, EffectiveHeartbeat, MaxHeartbeat));
+		}
+		bool AttemptsValid = true, ScanValid = true;
+		const auto EffectiveAttempts = ReadBoundedOrDefault(
+			"job.max.attempts", kDefaultMaxAttempts, kMinMaxAttempts, kMaxMaxAttempts, &RawAttemptsText, &AttemptsValid);
+		if (!AttemptsValid) {
+			poco_warning(Logger(), fmt::format("Invalid job.max.attempts='{}'; using default {} (valid [{}, {}]).",
+											   RawAttemptsText, EffectiveAttempts, kMinMaxAttempts, kMaxMaxAttempts));
+		}
+		const auto EffectiveScan = ReadBoundedOrDefault(
+			"job.scan.interval", kDefaultScanIntervalSec, kMinScanIntervalSec, kMaxScanIntervalSec, &RawScanText, &ScanValid);
+		if (!ScanValid) {
+			poco_warning(Logger(), fmt::format("Invalid job.scan.interval='{}'; using default {}s (valid [{}, {}]s).",
+											   RawScanText, EffectiveScan, kMinScanIntervalSec, kMaxScanIntervalSec));
 		}
 		RegisterJobTypes();
 		if (!Running_) {
