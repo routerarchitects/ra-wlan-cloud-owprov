@@ -154,51 +154,122 @@ namespace OpenWifi {
 
 		try {
 			Poco::Data::Session Session = Pool_.get();
+			if (Session.isTransaction()) {
+				Logger().critical(fmt::format("InventoryDB: Cannot ensure unique index '{}' on '{}' while session has an active transaction.", kSerialCanonicalUniqueIndex, TableName_));
+				return false;
+			}
 
-			// Verify via PostgreSQL catalogs that the required unique index exists, is valid,
-			// is not partial, has one key attribute, and covers lower(serialnumber).
-			bool Verified = false;
-			std::string VerifySQL = ConvertParams(
-				"SELECT true "
-				"FROM pg_index i "
-				"JOIN pg_class idx_cls ON idx_cls.oid = i.indexrelid "
-				"JOIN pg_class tbl_cls ON tbl_cls.oid = i.indrelid "
-				"JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace "
-				"WHERE tbl_cls.oid = to_regclass(?) "
-				"  AND idx_cls.oid = to_regclass(quote_ident(ns.nspname) || '.' || ?) "
-				"  AND idx_cls.relnamespace = tbl_cls.relnamespace "
-				"  AND i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indnkeyatts = 1 "
-				"  AND lower(replace(replace(pg_get_expr(i.indexprs, i.indrelid), ' ', ''), '\"', '')) "
-				"      IN ('lower(serialnumber)', 'lower((serialnumber)::text)')");
 			std::string UseTable = TableName_;
 			std::string UseIndex = kSerialCanonicalUniqueIndex;
 
-			Session << VerifySQL,
-				Poco::Data::Keywords::into(Verified),
-				Poco::Data::Keywords::use(UseTable),
-				Poco::Data::Keywords::use(UseIndex),
-				Poco::Data::Keywords::now;
+			struct IndexState {
+				std::string QuotedSchema;
+				bool ExpectedDef = false;
+				bool Valid = false;
+			};
 
-			if (!Verified) {
-				Logger().critical(fmt::format(
-					"InventoryDB: Required PostgreSQL unique index '{}' on table '{}' is missing or invalid. "
-					"Create the index through the controlled database migration before starting OWPROV: "
-					"'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({});'.",
-					kSerialCanonicalUniqueIndex, TableName_,
-					kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
+			// Inspect via PostgreSQL catalogs using identical criteria for startup validation,
+			// invalid-index recovery, and post-operation verification.
+			auto InspectIndex = [&]() -> IndexState {
+				IndexState State;
+				std::string InspectSQL = ConvertParams(
+					"SELECT quote_ident(ns.nspname), "
+					"       COALESCE(i.indrelid = tbl_cls.oid "
+					"                AND i.indisunique AND i.indpred IS NULL "
+					"                AND i.indnkeyatts = 1 "
+					"                AND am.amname = 'btree' "
+					"                AND opc.opcname = 'text_ops' AND opc.opcdefault "
+					"                AND a.attcollation = i.indcollation[0] "
+					"                AND (COALESCE((to_jsonb(i.*) ->> 'indnullsnotdistinct')::boolean, false) = false) "
+					"                AND lower(replace(replace(pg_get_expr(i.indexprs, i.indrelid), ' ', ''), '\"', '')) "
+					"                    IN ('lower(serialnumber)', 'lower((serialnumber)::text)'), false), "
+					"       COALESCE(i.indisvalid, false) "
+					"FROM pg_class tbl_cls "
+					"JOIN pg_namespace ns ON ns.oid = tbl_cls.relnamespace "
+					"JOIN pg_class idx_cls ON idx_cls.relnamespace = ns.oid "
+					"LEFT JOIN pg_index i ON i.indexrelid = idx_cls.oid "
+					"LEFT JOIN pg_am am ON am.oid = idx_cls.relam "
+					"LEFT JOIN pg_opclass opc ON opc.oid = i.indclass[0] "
+					"LEFT JOIN pg_attribute a ON a.attrelid = tbl_cls.oid "
+					"                        AND a.attname = 'serialnumber' "
+					"                        AND NOT a.attisdropped "
+					"WHERE tbl_cls.oid = to_regclass(?) "
+					"  AND idx_cls.oid = to_regclass(quote_ident(ns.nspname) || '.' || ?)");
+				Session << InspectSQL,
+					Poco::Data::Keywords::into(State.QuotedSchema),
+					Poco::Data::Keywords::into(State.ExpectedDef),
+					Poco::Data::Keywords::into(State.Valid),
+					Poco::Data::Keywords::use(UseTable),
+					Poco::Data::Keywords::use(UseIndex),
+					Poco::Data::Keywords::now;
+				return State;
+			};
+
+			auto State = InspectIndex();
+			if (!State.QuotedSchema.empty()) {
+				if (!State.ExpectedDef) {
+					Logger().critical(fmt::format("InventoryDB: PostgreSQL index '{}' on table '{}' exists with a conflicting definition and does not match the required unique index on '{}'.", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
+					return false;
+				}
+				if (State.Valid) {
+					return true;
+				}
+			}
+
+			uint64_t DupCount = 0;
+			Session << fmt::format(
+				"SELECT COUNT(*) FROM (SELECT {} FROM {} WHERE serialnumber IS NOT NULL GROUP BY {} HAVING COUNT(*) > 1) sub",
+				kCanonicalSerialExprSQL, TableName_, kCanonicalSerialExprSQL),
+				Poco::Data::Keywords::into(DupCount),
+				Poco::Data::Keywords::now;
+			if (DupCount > 0) {
+				std::string Conflicts;
+				Session << fmt::format(
+					"SELECT COALESCE(LEFT(string_agg(grp, '; '), 2048), '') FROM ("
+					"SELECT {} || ' (' || LEFT(string_agg(id || ':' || serialnumber, ', ' ORDER BY id), 512) || ')' AS grp "
+					"FROM {} WHERE serialnumber IS NOT NULL "
+					"GROUP BY {} HAVING COUNT(*) > 1 ORDER BY {} LIMIT 20) sub",
+					kCanonicalSerialExprSQL, TableName_, kCanonicalSerialExprSQL, kCanonicalSerialExprSQL),
+					Poco::Data::Keywords::into(Conflicts),
+					Poco::Data::Keywords::now;
+				Logger().critical(fmt::format("InventoryDB: Cannot build unique index '{}' on '{}': {} duplicate canonical serial number groups detected [{}]. Please deduplicate records before starting OWPROV.", kSerialCanonicalUniqueIndex, TableName_, DupCount, Conflicts));
+				return false;
+			}
+
+			if (!State.QuotedSchema.empty()) {
+				int ServerVersionNum = 0;
+				Session << "SELECT current_setting('server_version_num')::int",
+					Poco::Data::Keywords::into(ServerVersionNum),
+					Poco::Data::Keywords::now;
+				if (ServerVersionNum < 120000) {
+					Logger().critical(fmt::format("InventoryDB: Invalid PostgreSQL unique index '{}.{}' requires PostgreSQL 12+ for concurrent reindexing (detected server_version_num={}); recover the index manually before starting OWPROV.", State.QuotedSchema, kSerialCanonicalUniqueIndex, ServerVersionNum));
+					return false;
+				}
+
+				Logger().warning(fmt::format("InventoryDB: Reindexing invalid PostgreSQL unique index '{}.{}' concurrently.", State.QuotedSchema, kSerialCanonicalUniqueIndex));
+				Session << fmt::format("REINDEX INDEX CONCURRENTLY {}.{}", State.QuotedSchema, kSerialCanonicalUniqueIndex),
+					Poco::Data::Keywords::now;
+			} else {
+				Logger().information(fmt::format("InventoryDB: Creating missing PostgreSQL unique index '{}' on '{}' ({}).", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL));
+				Session << fmt::format("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})", kSerialCanonicalUniqueIndex, TableName_, kCanonicalSerialExprSQL),
+					Poco::Data::Keywords::now;
+			}
+
+			State = InspectIndex();
+			if (State.QuotedSchema.empty() || !State.ExpectedDef || !State.Valid) {
+				Logger().critical(fmt::format("InventoryDB: Post-operation verification failed for unique index '{}' on '{}'.", kSerialCanonicalUniqueIndex, TableName_));
 				return false;
 			}
 
 			return true;
+		} catch (const Poco::Exception &E) {
+			Logger().critical(fmt::format("InventoryDB: Failed to ensure unique index '{}' on '{}': {}", kSerialCanonicalUniqueIndex, TableName_, E.displayText()));
+			return false;
 		} catch (const std::exception &E) {
-			Logger().critical(fmt::format(
-				"InventoryDB: Failed to verify unique index '{}' on '{}': {}",
-				kSerialCanonicalUniqueIndex, TableName_, E.what()));
+			Logger().critical(fmt::format("InventoryDB: Failed to ensure unique index '{}' on '{}': {}", kSerialCanonicalUniqueIndex, TableName_, E.what()));
 			return false;
 		} catch (...) {
-			Logger().critical(fmt::format(
-				"InventoryDB: Failed to verify unique index '{}' on '{}': unknown exception",
-				kSerialCanonicalUniqueIndex, TableName_));
+			Logger().critical(fmt::format("InventoryDB: Failed to ensure unique index '{}' on '{}': unknown exception", kSerialCanonicalUniqueIndex, TableName_));
 			return false;
 		}
 	}

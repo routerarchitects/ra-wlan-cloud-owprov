@@ -1,7 +1,8 @@
 -- Migration: 001_inventory_serial_canonical_unique_idx.sql
 -- Description: Create canonical case-insensitive unique index on inventory (lower(serialnumber))
--- Execution Prerequisite: Run once before deploying updated OWPROV instances.
---                         Must execute OUTSIDE an explicit transaction block (CONCURRENTLY requirement).
+-- Execution Note: Optional for standalone/DBA pre-execution (requires an existing inventory table);
+--                 OWPROV performs the equivalent migration through InventoryDB::Upgrade() at startup.
+--                 Must execute OUTSIDE an explicit transaction block (CONCURRENTLY requirement).
 
 -- 1. Audit check: detect if any duplicate canonical serial numbers exist before indexing
 DO $$
